@@ -659,14 +659,59 @@ static const char *k_win_user_prefix = "\\users\\player\\";
    CachedShaders cache), each of which used to re-read the whole directory.
    Entries are dropped when the directory's mtime changes or we create in it. */
 typedef struct { char dir[1024]; time_t mtime; long mtime_ns; char *names; size_t len; } DirCache;
-static DirCache g_dircache[16];
+#define DIRCACHE_N 64
+static DirCache g_dircache[DIRCACHE_N];
 static int g_dircache_next;
 static pthread_mutex_t g_dircache_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Negative cache of confirmed-missing directory prefixes (e.g. <game>/DATA/DATA):
+ * Skyrim probes every loose mod file under DATA/DATA/... before DATA/..., which
+ * with 68k+ dubbing .fuz files would otherwise trigger >1M FUSE stat() calls. */
+#define NEGDIR_N 64
+static char g_negdir[NEGDIR_N][512];
+static size_t g_negdir_len[NEGDIR_N];
+static int g_negdir_next;
+
+static void negdir_clear(void) {
+    pthread_mutex_lock(&g_dircache_mu);
+    for (int i = 0; i < NEGDIR_N; i++) g_negdir_len[i] = 0;
+    pthread_mutex_unlock(&g_dircache_mu);
+}
+
+static void negdir_add(const char *path) {
+    size_t l = strlen(path);
+    if (!l || l + 2 >= sizeof g_negdir[0]) return;
+    pthread_mutex_lock(&g_dircache_mu);
+    for (int i = 0; i < NEGDIR_N; i++) {
+        if (g_negdir_len[i] == l && !strncasecmp(g_negdir[i], path, l)) {
+            pthread_mutex_unlock(&g_dircache_mu);
+            return;
+        }
+    }
+    int slot = g_negdir_next++ & (NEGDIR_N - 1);
+    memcpy(g_negdir[slot], path, l + 1);
+    g_negdir_len[slot] = l;
+    pthread_mutex_unlock(&g_dircache_mu);
+}
+
+static int negdir_hit(const char *path) {
+    pthread_mutex_lock(&g_dircache_mu);
+    for (int i = 0; i < NEGDIR_N; i++) {
+        size_t l = g_negdir_len[i];
+        if (l && !strncasecmp(path, g_negdir[i], l) && (path[l] == '/' || path[l] == 0)) {
+            pthread_mutex_unlock(&g_dircache_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_dircache_mu);
+    return 0;
+}
+
 static void dircache_forget(const char *dir) {
     pthread_mutex_lock(&g_dircache_mu);
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < DIRCACHE_N; i++)
         if (g_dircache[i].names && !strcmp(g_dircache[i].dir, dir)) g_dircache[i].dir[0] = 0;
+    for (int i = 0; i < NEGDIR_N; i++) g_negdir_len[i] = 0;
     pthread_mutex_unlock(&g_dircache_mu);
 }
 
@@ -676,14 +721,14 @@ static int dir_lookup_ci(const char *dir, char *comp, size_t compsz) {
     if (stat(dir, &st) != 0) return 0;
     pthread_mutex_lock(&g_dircache_mu);
     DirCache *dc = NULL;
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < DIRCACHE_N; i++)
         if (g_dircache[i].names && !strcmp(g_dircache[i].dir, dir) &&
             g_dircache[i].mtime == st.st_mtim.tv_sec && g_dircache[i].mtime_ns == st.st_mtim.tv_nsec)
             dc = &g_dircache[i];
     if (!dc) {
         DIR *d = opendir(dir);
         if (!d) { pthread_mutex_unlock(&g_dircache_mu); return 0; }
-        dc = &g_dircache[g_dircache_next++ & 15];
+        dc = &g_dircache[g_dircache_next++ & (DIRCACHE_N - 1)];
         free(dc->names);
         dc->names = NULL; dc->len = 0;
         size_t cap = 0;
@@ -710,13 +755,14 @@ static int dir_lookup_ci(const char *dir, char *comp, size_t compsz) {
     return hit;
 }
 
-/* Resolve each path component case-insensitively under host directory `base`. */
-static int resolve_ci(char *path) {
+/* Resolve each path component case-insensitively, skipping already-known host root prefix. */
+static int resolve_ci_from(char *path, size_t prefix_len) {
+    if (negdir_hit(path)) return 0;
     struct stat st;
     if (stat(path, &st) == 0) return 1;
     /* Common miss: the directory exists with the right case, the file doesn't. */
     char *slash = strrchr(path, '/');
-    if (slash && slash != path) {
+    if (slash && slash != path && (size_t)(slash - path) >= prefix_len) {
         *slash = 0;
         int parent_ok = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
         char comp[260];
@@ -734,8 +780,18 @@ static int resolve_ci(char *path) {
     char out[1024];
     size_t on = 0;
     const char *p = path;
-    if (*p == '/') { out[on++] = '/'; p++; }
-    out[on] = 0;
+    if (prefix_len > 0 && prefix_len < sizeof out - 2 && path[prefix_len] == '/') {
+        memcpy(out, path, prefix_len + 1);
+        on = prefix_len + 1;
+        out[on] = 0;
+        p = path + prefix_len + 1;
+    } else if (*p == '/') {
+        out[on++] = '/';
+        p++;
+        out[on] = 0;
+    } else {
+        out[0] = 0;
+    }
     int found = 1;
     while (*p) {
         const char *e = strchr(p, '/');
@@ -744,10 +800,22 @@ static int resolve_ci(char *path) {
         if (len >= sizeof comp) return 0;
         memcpy(comp, p, len);
         comp[len] = 0;
-        char probe[1024];
-        snprintf(probe, sizeof probe, "%s%s", on ? out : "./", comp);
-        if (found && stat(probe, &st) != 0) {
-            if (!dir_lookup_ci(on ? out : ".", comp, sizeof comp)) found = 0;
+        if (found) {
+            char probe[1024];
+            snprintf(probe, sizeof probe, "%s%s", on ? out : "./", comp);
+            if (stat(probe, &st) != 0) {
+                char dirbuf[1024];
+                if (on > 1 && out[on - 1] == '/') {
+                    memcpy(dirbuf, out, on - 1);
+                    dirbuf[on - 1] = 0;
+                } else {
+                    snprintf(dirbuf, sizeof dirbuf, "%s", on ? out : ".");
+                }
+                if (!dir_lookup_ci(dirbuf, comp, sizeof comp)) {
+                    found = 0;
+                    if (e) negdir_add(probe); /* missing intermediate directory */
+                }
+            }
         }
         on += (size_t)snprintf(out + on, sizeof out - on, "%s%s", comp, e ? "/" : "");
         p = e ? e + 1 : p + len;
@@ -755,6 +823,8 @@ static int resolve_ci(char *path) {
     strcpy(path, out);
     return found;
 }
+
+static int resolve_ci(char *path) { return resolve_ci_from(path, 0); }
 
 int rt_host_path(const char *win, char *out, size_t outsz) {
     char tmp[1024];
@@ -775,11 +845,15 @@ int rt_host_path(const char *win, char *out, size_t outsz) {
         root = g_save_dir; /* unknown absolute path: sandbox it */
         rel = tmp + 1;
     }
-    if (root) snprintf(out, outsz, "%s/%s", root, rel);
-    else snprintf(out, outsz, "%s", rel);
+    size_t prefix_len = 0;
+    if (root) {
+        prefix_len = strlen(root);
+        snprintf(out, outsz, "%s/%s", root, rel);
+    } else {
+        snprintf(out, outsz, "%s", rel);
+    }
     for (char *q = out; *q; q++) if (*q == '\\') *q = '/';
-    /* collapse "//" and "./" */
-    return resolve_ci(out);
+    return resolve_ci_from(out, prefix_len);
 }
 
 static void mkdirs_for(const char *path) {
@@ -787,6 +861,7 @@ static void mkdirs_for(const char *path) {
     snprintf(tmp, sizeof tmp, "%s", path);
     for (char *q = tmp + 1; *q; q++)
         if (*q == '/') { *q = 0; mkdir(tmp, 0755); *q = '/'; }
+    negdir_clear();
 }
 
 SHIM(CreateFileA) {
@@ -1017,7 +1092,7 @@ SHIM(GetFileAttributesExA) {
     struct stat st;
     uint32_t out = ARG(2);
     if (!rt_host_path(GSTR(ARG(0)), host, sizeof host) || stat(host, &st)) {
-        LOG("GetFileAttributesExA failed: %s (%s): %s", GSTR(ARG(0)), host, strerror(errno));
+        TRACE("GetFileAttributesExA failed: %s (%s): %s", GSTR(ARG(0)), host, strerror(errno));
         rt_set_last_error(c, ERROR_FILE_NOT_FOUND);
         RET(0, 3);
     }
@@ -1048,18 +1123,18 @@ SHIM(CreateDirectoryA) {
     rt_host_path(GSTR(ARG(0)), host, sizeof host);
     mkdirs_for(host);
     int ok = mkdir(host, 0755) == 0;
+    if (ok) negdir_clear();
     if (!ok && errno == EEXIST) rt_set_last_error(c, ERROR_ALREADY_EXISTS);
     RET(ok, 2);
 }
 
 static int find_next(GFind *g, uint32_t out) {
     struct dirent *de;
+    int dfd = dirfd(g->d);
     while ((de = readdir(g->d))) {
         if (fnmatch(g->pat, de->d_name, FNM_CASEFOLD)) continue;
-        char full[1400];
         struct stat st;
-        snprintf(full, sizeof full, "%s/%s", g->dir, de->d_name);
-        if (stat(full, &st)) continue;
+        if (fstatat(dfd, de->d_name, &st, 0)) continue;
         memset(MEM + out, 0, 320);
         M32(out) = attrs_of(&st);
         unix_to_filetime(st.st_mtime, out + 4);
@@ -1074,19 +1149,26 @@ static int find_next(GFind *g, uint32_t out) {
 }
 
 SHIM(FindFirstFileA) {
-    char host[1024];
-    rt_host_path(GSTR(ARG(0)), host, sizeof host);
+    const char *win = GSTR(ARG(0));
+    char win_dir[1024], pat[260] = "*";
+    snprintf(win_dir, sizeof win_dir, "%s", win);
+    char *sep = NULL;
+    for (char *q = win_dir; *q; q++) if (*q == '\\' || *q == '/') sep = q;
+    if (sep) {
+        snprintf(pat, sizeof pat, "%s", sep + 1);
+        *sep = 0;
+    } else {
+        snprintf(pat, sizeof pat, "%s", win_dir);
+        strcpy(win_dir, ".");
+    }
+    if (!strcmp(pat, "*.*")) strcpy(pat, "*");
+    char host_dir[1024];
+    rt_host_path(win_dir, host_dir, sizeof host_dir);
     GFind *g = calloc(1, sizeof *g);
-    char *slash = strrchr(host, '/');
-    if (slash) { *slash = 0; snprintf(g->dir, sizeof g->dir, "%s", host); snprintf(g->pat, sizeof g->pat, "%s", slash + 1); }
-    else { strcpy(g->dir, "."); snprintf(g->pat, sizeof g->pat, "%s", host); }
-    if (!strcmp(g->pat, "*.*")) strcpy(g->pat, "*");
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s", g->dir);
-    resolve_ci(dir);
-    snprintf(g->dir, sizeof g->dir, "%s", dir);
+    snprintf(g->dir, sizeof g->dir, "%s", host_dir);
+    snprintf(g->pat, sizeof g->pat, "%s", pat);
     g->d = opendir(g->dir);
-    LOG("FindFirstFileA %s -> %s/%s%s", GSTR(ARG(0)), g->dir, g->pat, g->d ? "" : " (no such folder)");
+    TRACE("FindFirstFileA %s -> %s/%s%s", win, g->dir, g->pat, g->d ? "" : " (no such folder)");
     if (!g->d || !find_next(g, ARG(1))) {
         if (g->d) closedir(g->d);
         free(g);
