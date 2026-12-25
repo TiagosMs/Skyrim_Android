@@ -103,6 +103,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private static final String[] FADE_V = {"2.5", "4.5", "6.5", "9.0"};
     private static final String[] FPS_MODES = {"Desligado", "FPS", "FPS + Frametime", "DXVK Completo"};
     private static final String[] FPS_CORNERS = {"Topo direita", "Topo esquerda", "Base direita", "Base esquerda"};
+    private static final String[] FPS_LIMITS = {"Sem limite", "24 FPS", "30 FPS", "40 FPS", "45 FPS", "50 FPS", "60 FPS"};
+    private static final int[] FPS_LIMIT_V = {0, 24, 30, 40, 45, 50, 60};
     private static final String[] DEADZONES = {"0%", "5%", "10%", "15%", "20%", "25%"};
     private static final int[] DEADZONE_V = {0, 5, 10, 15, 20, 25};
 
@@ -634,6 +636,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
         prefs.edit().putInt("aspectShown", aspect.getSelectedItemPosition()).apply();
+        addSpinnerRow(displayPanel, "fps_limit", "Limite de FPS", FPS_LIMITS, 6);
         addSwitchRow(displayPanel, "vsync", "Sincronização vertical (VSync)", "Evita cortes na imagem", true);
         addSwitchRow(displayPanel, "fxaa", "FXAA", "Suavização leve pós-processada", false);
 
@@ -1163,10 +1166,11 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         String padDesc = pads.isEmpty() ? "Touch / Nenhum controle conectado" : String.join(", ", pads);
         summaryText.setText(String.format(Locale.US,
                 "Resolução: %dx%d (%s)  ·  Predefinição: %s\n"
-                + "Contador de FPS: %s  ·  Mods: %d/%d  ·  Plugins: %d/%d\n"
+                + "FPS: %s  ·  Limite: %s  ·  Mods: %d/%d  ·  Plugins: %d/%d\n"
                 + "Controle: %s",
                 mode[0], mode[1], ASPECTS[sel("aspect")], PRESETS[sel("preset")],
-                FPS_MODES[sel("fps_mode")], activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));
+                FPS_MODES[sel("fps_mode")], FPS_LIMITS[sel("fps_limit")],
+                activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));
         diagText.setText(folderReady
                 ? "Executável PE32 validado · DLLs 32-bit OK · Vozes xWMA (WMAv2/WMAPro) · Overlay VFS de Mods ativo"
                 : "Corrija as pendências acima para habilitar o botão Jogar.");
@@ -1546,7 +1550,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                     + (chk("invert_y", false) ? "1" : "0") + " "
                     + (chk("rumble", true) ? "1" : "0") + " "
                     + (chk("auto_hide_touch", true) ? "1" : "0") + "\n");
-            writeFile(new File(save, "hud.cfg"), sel("fps_mode") + " " + sel("fps_corner") + "\n");
+            writeFile(new File(save, "hud.cfg"),
+                    sel("fps_mode") + " " + sel("fps_corner") + " " + FPS_LIMIT_V[sel("fps_limit")] + "\n");
         } catch (Exception ex) {
             folderStatus.setText("Erro ao salvar configurações: " + ex.getMessage());
             folderStatus.setTextColor(COL_ERR);

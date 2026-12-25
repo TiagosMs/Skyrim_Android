@@ -500,17 +500,35 @@ int main(int argc, char **argv) {
     { extern void rt_watchdog_start(void); rt_watchdog_start(); }
     /* dxvk writes its pipeline state cache to the working directory; keep the game folder clean */
     if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", g_save_dir, 1);
-    /* Optional DXVK full HUD configured by launcher in <save>/hud.cfg ("<mode> <corner>"):
-     * mode 3 enables DXVK's native Vulkan HUD; modes 1-2 use our crisp D3D9 FPS overlay. */
-    if (!getenv("DXVK_HUD")) {
+    /* HUD & FPS limiter configured by launcher in <save>/hud.cfg ("<mode> <corner> <fps_limit>"):
+     * mode 3 enables DXVK's native Vulkan HUD; modes 1-2 use our crisp D3D9 FPS overlay;
+     * fps_limit > 0 sets DXVK_FRAME_RATE for precise frame pacing (overrides VSync mismatch). */
+    {
         char hudp[1100];
         snprintf(hudp, sizeof hudp, "%s/hud.cfg", g_save_dir);
         FILE *hf = fopen(hudp, "r");
         if (hf) {
-            int mode = 0, corner = 0;
-            if (fscanf(hf, "%d %d", &mode, &corner) >= 1 && mode == 3)
-                setenv("DXVK_HUD", "fps,frametimes,memory,devinfo,scale=1.5", 1);
+            int mode = 0, corner = 0, fps_limit = 0;
+            int got = fscanf(hf, "%d %d %d", &mode, &corner, &fps_limit);
             fclose(hf);
+            if (got >= 1) {
+                if (mode == 3) {
+                    if (!getenv("DXVK_HUD"))
+                        setenv("DXVK_HUD", "fps,frametimes,memory,devinfo,scale=1.5", 1);
+                } else {
+                    unsetenv("DXVK_HUD");
+                }
+            }
+            if (got >= 3) {
+                if (fps_limit > 0 && fps_limit <= 240) {
+                    char rate[16];
+                    snprintf(rate, sizeof rate, "%d", fps_limit);
+                    setenv("DXVK_FRAME_RATE", rate, 1);
+                    LOG("fps limiter: %d FPS (DXVK_FRAME_RATE)", fps_limit);
+                } else {
+                    unsetenv("DXVK_FRAME_RATE");
+                }
+            }
         }
     }
     check_game_dir();
