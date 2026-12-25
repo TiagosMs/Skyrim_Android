@@ -338,6 +338,7 @@ public class LauncherActivity extends Activity {
     }
 
     private static File findCi(File dir, String name) {
+        if (dir == null || !dir.isDirectory()) return null;
         File f = new File(dir, name);
         if (f.exists()) return f;
         String[] l = dir.list();
@@ -345,38 +346,91 @@ public class LauncherActivity extends Activity {
         return null;
     }
 
-    // SHA-1 of the Steam TESV.exe (1.9.32.0.8) the port was recompiled from:
-    // other versions have different code at different addresses and would crash.
-    private static final String SHA_TESV_STEAM = "f39aecebf6e332616c4c518617073f6e8250e0f8";
-
-    private void checkSha(File f, String want, String name, List<String> bad) {
-        String got = sha1(f);
-        if (got == null) bad.add("cannot read " + name);
-        else if (!got.equals(want)) bad.add(name + " is the wrong version (SHA-1 " + got.substring(0, 8)
-                + ", expected " + want.substring(0, 8) + ")");
-    }
-
-    /* SHA-1 as hex, cached by path, size and modification time; null if unreadable. */
-    private String sha1(File f) {
-        String key = "sha1:" + f.getAbsolutePath(), stamp = f.length() + ":" + f.lastModified();
-        String cached = prefs.getString(key, null);
-        if (cached != null && cached.startsWith(stamp + "=")) return cached.substring(stamp.length() + 1);
-        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
-            byte[] buf = new byte[1 << 16];
-            for (int n; (n = in.read(buf)) > 0; ) md.update(buf, 0, n);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : md.digest()) sb.append(String.format("%02x", b));
-            String hex = sb.toString();
-            prefs.edit().putString(key, stamp + "=" + hex).apply();
-            return hex;
-        } catch (Exception e) {
-            return null;
+    private static File findDll(File dir, String name) {
+        File f = findCi(dir, name);
+        if (f != null && f.isFile()) return f;
+        File redist = findCi(dir, "redist");
+        if (redist != null && redist.isDirectory()) {
+            f = findCi(redist, name);
+            if (f != null && f.isFile()) return f;
         }
+        return null;
     }
+
+    private static final class PeInfo {
+        boolean readable;
+        boolean validPe;
+        boolean is32;
+        boolean is64;
+        boolean hasBind;
+        long timestamp;
+        long entry;
+        long imageSize;
+    }
+
+    private static int u16(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
+    }
+
+    private static long u32(byte[] b, int o) {
+        return (b[o] & 0xFFL) | ((b[o + 1] & 0xFFL) << 8)
+                | ((b[o + 2] & 0xFFL) << 16) | ((b[o + 3] & 0xFFL) << 24);
+    }
+
+    /* Reads PE headers (no full-file hash) to validate 32-bit x86 vs 64-bit SE/GOG
+     * and detect SteamStub (.bind) without locking to a Steam-only SHA-1. */
+    private static PeInfo inspectPe(File f) {
+        PeInfo p = new PeInfo();
+        byte[] hdr = new byte[4096];
+        int got;
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            got = 0;
+            while (got < hdr.length) {
+                int n = in.read(hdr, got, hdr.length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+        } catch (Exception e) {
+            return p;
+        }
+        p.readable = true;
+        if (got < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return p;
+        long peOffL = u32(hdr, 0x3C);
+        if (peOffL < 0 || peOffL + 24 > got) return p;
+        int pe = (int) peOffL;
+        if (u32(hdr, pe) != 0x4550L) return p;
+        p.validPe = true;
+        int machine = u16(hdr, pe + 4);
+        int nsec = u16(hdr, pe + 6);
+        p.timestamp = u32(hdr, pe + 8);
+        int optsz = u16(hdr, pe + 20);
+        int opt = pe + 24;
+        if (opt + optsz > got || optsz < 64) return p;
+        int magic = u16(hdr, opt);
+        p.is64 = (machine == 0x8664 || magic == 0x020B);
+        p.is32 = (machine == 0x014C && magic == 0x010B);
+        if (p.is32) {
+            long epRva = u32(hdr, opt + 16);
+            long base = u32(hdr, opt + 28);
+            p.entry = epRva != 0 ? base + epRva : 0;
+            p.imageSize = u32(hdr, opt + 56);
+        }
+        int sec = opt + optsz;
+        for (int i = 0; i < nsec && sec + 40 * (i + 1) <= got; i++) {
+            int o = sec + 40 * i;
+            if (hdr[o] == '.' && hdr[o + 1] == 'b' && hdr[o + 2] == 'i'
+                    && hdr[o + 3] == 'n' && hdr[o + 4] == 'd' && hdr[o + 5] == 0) {
+                p.hasBind = true;
+            }
+        }
+        return p;
+    }
+
+    private String detectedExeNote = "";
 
     /* Returns the list of problems with the folder (empty when it is ready). */
     private List<String> checkFolder(String path) {
+        detectedExeNote = "";
         List<String> bad = new ArrayList<>();
         if (path == null) { bad.add("no folder chosen"); return bad; }
         File d = new File(path);
@@ -386,22 +440,69 @@ public class LauncherActivity extends Activity {
         if (data == null) bad.add("Data folder missing");
         else if (esm == null) bad.add(data.canRead() ? "Data/Skyrim.esm missing" : "cannot read the Data folder");
         else if (!esm.canRead()) bad.add("cannot read Data/Skyrim.esm");
-        // Only the original exe is checked: Steamless output differs between Steamless versions.
-        File packed = findCi(d, "TESV.exe");
-        if (packed != null) checkSha(packed, SHA_TESV_STEAM, "TESV.exe", bad);
-        if (findCi(d, "TESV_unpacked.exe") == null && findCi(d, "TESV.exe.unpacked.exe") == null)
-            bad.add(packed != null ? "TESV_unpacked.exe missing (unpack TESV.exe with Steamless)" : "TESV_unpacked.exe missing");
-        for (String n : new String[] {"d3dx9_42.dll", "X3DAudio1_7.dll", "binkw32.dll"})
-            if (findCi(d, n) == null) bad.add(n + " missing");
+
+        // Accept unpacked Steam copies (TESV_unpacked.exe / TESV.exe.unpacked.exe)
+        // AND personal/DRM-free 32-bit TESV.exe copies without SteamStub (.bind).
+        String[] candidates = {"TESV_unpacked.exe", "TESV.exe.unpacked.exe", "TESV.exe"};
+        File chosenExe = null;
+        PeInfo chosenPe = null;
+        File boundExe = null;
+        File badArchExe = null;
+        File unreadableExe = null;
+        for (String name : candidates) {
+            File f = findCi(d, name);
+            if (f == null || !f.isFile()) continue;
+            PeInfo pi = inspectPe(f);
+            if (!pi.readable) { if (unreadableExe == null) unreadableExe = f; continue; }
+            if (!pi.validPe || !pi.is32) { if (badArchExe == null) badArchExe = f; continue; }
+            if (pi.hasBind) { if (boundExe == null) boundExe = f; continue; }
+            chosenExe = f;
+            chosenPe = pi;
+            break;
+        }
+        if (chosenExe == null) {
+            File se = findCi(d, "SkyrimSE.exe");
+            if (se != null && se.isFile()) {
+                bad.add("SkyrimSE.exe (64-bit Special/Anniversary Edition / GOG) is not supported; requires 32-bit Skyrim (2011) TESV.exe");
+            } else if (badArchExe != null) {
+                bad.add(badArchExe.getName() + " is not a 32-bit x86 Skyrim (2011) executable");
+            } else if (boundExe != null) {
+                bad.add(boundExe.getName() + " is SteamStub-protected (.bind): unpack with Steamless into TESV_unpacked.exe or use a DRM-free TESV.exe");
+            } else if (unreadableExe != null) {
+                bad.add("cannot read " + unreadableExe.getName());
+            } else {
+                bad.add("TESV.exe (or TESV_unpacked.exe) missing");
+            }
+        } else {
+            boolean matchesBuild = (chosenPe.entry == BuildConfig.EXPECTED_EXE_ENTRY
+                    && chosenPe.timestamp == BuildConfig.EXPECTED_EXE_TIMESTAMP);
+            detectedExeNote = matchesBuild
+                    ? chosenExe.getName() + " (32-bit DRM-free, matches build)"
+                    : String.format("%s (32-bit custom build ep=0x%x ts=0x%x — rebuild APK from this exe if it crashes)",
+                            chosenExe.getName(), chosenPe.entry, chosenPe.timestamp);
+        }
+
+        for (String n : new String[] {"d3dx9_42.dll", "X3DAudio1_7.dll", "binkw32.dll"}) {
+            File dll = findDll(d, n);
+            if (dll == null) {
+                bad.add(n + " missing (32-bit)");
+            } else {
+                PeInfo dp = inspectPe(dll);
+                if (!dp.readable) bad.add("cannot read " + n);
+                else if (!dp.validPe || !dp.is32) bad.add(n + " is not 32-bit x86 (use SysWOW64 / DirectX Jun 2010 x86)");
+            }
+        }
         return bad;
     }
 
     private void refreshFolder() {
         String path = prefs.getString("folder", null);
-        folderText.setText(path == null ? "No folder chosen yet. Copy your Skyrim folder (with the 3 extra files) "
+        folderText.setText(path == null ? "No folder chosen yet. Copy your Skyrim (2011) folder (TESV.exe DRM-free or TESV_unpacked.exe, Data/, and the 3 32-bit DLLs) "
                 + "anywhere outside Android/data, e.g. Internal storage/Skyrim, then choose it here." : path);
         List<String> bad = checkFolder(path);
-        folderStatus.setText(bad.isEmpty() ? "Ready" : "Not ready: " + String.join(", ", bad));
+        folderStatus.setText(bad.isEmpty()
+                ? (detectedExeNote.isEmpty() ? "Ready" : "Ready — " + detectedExeNote)
+                : "Not ready: " + String.join(", ", bad));
         folderStatus.setTextColor(bad.isEmpty() ? Color.rgb(140, 200, 120) : Color.rgb(230, 150, 110));
         playButton.setEnabled(bad.isEmpty());
     }

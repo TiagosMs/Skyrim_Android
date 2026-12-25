@@ -26,3 +26,4 @@ android/app/.cxx/
 android/local.properties
 tools/__pycache__/
 desktop/build/
+.venv/

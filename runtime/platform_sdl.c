@@ -2,6 +2,9 @@
  * The same code runs on desktop Linux and on Android. */
 #include "game.h"
 #include "rt.h"
+#ifdef GAME_SKYRIM
+#include "skyrim_build_defaults.h"
+#endif
 #include <SDL2/SDL.h>
 #ifndef __ANDROID__
 #include <fcntl.h>
@@ -273,7 +276,7 @@ void platform_present_hook(void) {
 #ifdef GAME_SKYRIM
     /* bGamepadEnable (Controls menu toggle, not read from the INI at boot):
      * always on, the phone's pad and touch overlay are XInput pads. */
-    M8(0x12C3650) = 1;
+    if (SKYRIM_ADDR_GAMEPAD_ENABLE) M8(SKYRIM_ADDR_GAMEPAD_ENABLE) = 1;
 #endif
     if (g_frames % 300 == 0) LOG("frame %d", g_frames);
     {   /* canary: the main thread's static TLS pointer (TEB slot 0 +0x2C) */

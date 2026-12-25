@@ -5,6 +5,16 @@ apply plugin: 'com.android.application'
 // the native code is the same, so both builds share the CMake outputs.
 def dual = project.hasProperty('dual') && project.property('dual') == 'true'
 
+// Optional PE fingerprint emitted by tools/regen_gen.sh into gen/skyrim_build.properties.
+def buildMeta = new Properties()
+def buildMetaFile = file("../../gen/skyrim_build.properties")
+if (buildMetaFile.exists()) {
+    buildMetaFile.withInputStream { buildMeta.load(it) }
+}
+def expectedExeTs = buildMeta.getProperty("expectedExeTimestamp", "1363377381")   // 0x51437ce5 (1.9.32.0.8)
+def expectedExeEntry = buildMeta.getProperty("expectedExeEntry", "16083105")    // 0x00f568a1 (1.9.32.0.8)
+def expectedExeSize = buildMeta.getProperty("expectedExeImageSize", "26771456") // 0x01988000 (1.9.32.0.8)
+
 android {
     namespace "com.tj.skyrim"
     compileSdkVersion 34
@@ -13,6 +23,9 @@ android {
         applicationId dual ? "com.tj.skyrim.dual" : "com.tj.skyrim"
         resValue "string", "app_name", dual ? "Skyrim Dual" : "Skyrim"
         buildConfigField "boolean", "DUAL", dual ? "true" : "false"
+        buildConfigField "long", "EXPECTED_EXE_TIMESTAMP", "${expectedExeTs}L"
+        buildConfigField "long", "EXPECTED_EXE_ENTRY", "${expectedExeEntry}L"
+        buildConfigField "long", "EXPECTED_EXE_IMAGESIZE", "${expectedExeSize}L"
         minSdkVersion 28
         targetSdkVersion 29  // legacy storage: plain file access with the normal storage prompt
         versionCode 23

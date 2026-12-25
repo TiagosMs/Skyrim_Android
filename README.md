@@ -99,9 +99,11 @@ Everything comes from your own PC install of *The Elder Scrolls V: Skyrim* (2011
 
 #### Which executable?
 
-- `TESV.exe` 1.9.32.0.8 (the final Steam patch), SHA-1 starts with `f39aeceb`.
-- Other releases (retail disc, older patches, Special Edition) have different code and are untested. Discovery and lifting should work on them, but the hooks in `runtime/skyrim_shims.c` use fixed addresses that won't match. Special Edition is 64-bit DirectX 11 and won't work at all.
-- DLC and mods are untested. `Update.esm` is fine.
+- **Any 32-bit unpacked / DRM-free copy of *Skyrim* (2011 / Legendary Edition)** (`TESV.exe` without SteamStub `.bind`, or Steam `TESV.exe` unpacked with Steamless into `TESV_unpacked.exe`).
+- `TESV.exe` 1.9.32.0.8 matches the default build fingerprint directly (no Steam-only SHA-1 lock in this fork).
+- Other 32-bit 2011 builds/patches can be recompiled with `tools/regen_gen.sh GAME [DLL_DIR]`; `tools/skyrim_pe.py` auto-discovers runtime hook addresses and emits `gen/skyrim_build.h` + `gen/skyrim_build.properties`.
+- **GOG / Steam Special Edition & Anniversary Edition (`SkyrimSE.exe`) are 64-bit DirectX 11 and incompatible** (GOG never released the 2011 32-bit version).
+- DLC (`Dawnguard`, `HearthFires`, `Dragonborn`) and `Update.esm` are supported; consider omitting `HighResTexturePack01-03.*` on Android to save ~4.7 GB and avoid 32-bit memory limits.
 
 See 3. Installing for instructions.
 

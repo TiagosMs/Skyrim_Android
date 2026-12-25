@@ -25,6 +25,9 @@
 // two images are laid out on the second display's dxvk swap chain (see dxvk's
 // wsi_native_surface.h).
 #include "d3d9_bridge.h"
+#ifdef GAME_SKYRIM
+#include "skyrim_build_defaults.h"
+#endif
 #include <pthread.h>
 #include <initializer_list>
 #include <SDL2/SDL.h>
@@ -37,8 +40,13 @@
 extern "C" void dxvk_native_surface(void *hwnd, void *window, uint32_t width, uint32_t height);
 
 namespace {
+#ifdef GAME_SKYRIM
+const uint32_t IMENU_RENDER = SKYRIM_ADDR_IMENU_RENDER;
+const uint32_t VT_HUD = SKYRIM_ADDR_VT_HUD, VT_FAVORITES = SKYRIM_ADDR_VT_FAVORITES;
+#else
 const uint32_t IMENU_RENDER = 0x847000;
 const uint32_t VT_HUD = 0x10E537C, VT_FAVORITES = 0x10E4E18;
+#endif
 void *const HUD_HWND = (void *)(uintptr_t)0x48554431;  // "HUD1", only a key for dxvk
 
 // GFxMovieView (IMenu + 8) vtable offsets, as the game calls them.
@@ -427,8 +435,10 @@ void B_IDirect3DDevice9_GetScissorRect(CPU *c) {
 // ---------------------------------------------------------------- hooks
 extern "C" void hud_screen_setup_guest(void) {
 #ifdef GAME_SKYRIM
+    if (!IMENU_RENDER) { LOG("hud screen: disabled (IMenu::Render not resolved for this build)"); return; }
     uint32_t t = rt_thunk(hud_render, "hud_render");
     for (uint32_t vt : {VT_HUD, VT_FAVORITES}) {
+        if (!vt) continue;
         if (M32(vt + 6 * 4) != IMENU_RENDER) { LOG("hud screen: unexpected vtable at %08x", vt); continue; }
         M32(vt + 6 * 4) = t;
     }

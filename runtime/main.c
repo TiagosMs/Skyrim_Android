@@ -5,6 +5,9 @@
 #include "game.h"
 #include "rt.h"
 #include "rt_table.h"
+#ifdef GAME_SKYRIM
+#include "skyrim_build_defaults.h"
+#endif
 #include <stdarg.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -49,44 +52,104 @@ void rt_fatal(const char *fmt, ...) {
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
+/* Case-insensitive lookup in current dir (and optionally redist/ subdirs). */
+static int find_file_ci(const char *name, int check_redist, char *out, size_t outsz) {
+    static const char *const k_dirs[] = {"", "redist/", "Redist/", "REDIST/", NULL};
+    int limit = check_redist ? 4 : 1;
+    for (int i = 0; i < limit && k_dirs[i]; i++) {
+        char p[512];
+        snprintf(p, sizeof p, "%s%s", k_dirs[i], name);
+        if (!access(p, R_OK)) {
+            if (out && outsz) snprintf(out, outsz, "%s", p);
+            return 1;
+        }
+        DIR *d = opendir(k_dirs[i][0] ? k_dirs[i] : ".");
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcasecmp(de->d_name, name)) {
+                if (out && outsz) snprintf(out, outsz, "%s%s", k_dirs[i], de->d_name);
+                closedir(d);
+                return 1;
+            }
+        }
+        closedir(d);
+    }
+    return 0;
+}
+
+/* Quick PE header check used to prefer an unpacked 32-bit executable when
+ * both a SteamStub-packed TESV.exe and an unpacked copy coexist. */
+static int pe_is_unpacked_x86(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t hdr[4096];
+    size_t got = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    if (got < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return 0;
+    uint32_t pe = rd32(hdr + 0x3C);
+    if (pe + 24 > got || rd32(hdr + pe) != 0x4550) return 0;
+    uint16_t machine = rd16(hdr + pe + 4);
+    uint16_t nsec = rd16(hdr + pe + 6);
+    uint16_t optsz = rd16(hdr + pe + 20);
+    if (machine != 0x014Cu || pe + 24 + optsz + (uint32_t)nsec * 40 > got) return 0;
+    if (rd16(hdr + pe + 24) != 0x010Bu) return 0;
+    const uint8_t *sec = hdr + pe + 24 + optsz;
+    for (int i = 0; i < nsec; i++)
+        if (!memcmp(sec + 40 * i, ".bind", 6)) return 0;
+    return 1;
+}
+
 /* Loads a PE image at `want_base` (applying relocations if it differs from
  * the preferred base), resolves its imports and registers its exports.
  * Returns the entry point. */
 static uint32_t load_pe(const char *path, uint32_t want_base, const char *modname) {
+    char resolved[512] = "";
     FILE *f = NULL;
 #ifdef GAME_SKYRIM
-    /* The Steam TESV.exe is SteamStub-encrypted; prefer a Steamless copy. */
+    /* Support Steamless unpacked copies AND already-unpacked/DRM-free personal TESV.exe. */
     if (!strcmp(modname, GAME_EXE)) {
-        static const char *const k_unpacked[] = {"TESV.exe.unpacked.exe", "TESV_unpacked.exe", NULL};
-        for (int i = 0; !f && k_unpacked[i]; i++)
-            if ((f = fopen(k_unpacked[i], "rb"))) LOG("using %s", k_unpacked[i]);
-    }
-#endif
-    if (!f) f = fopen(path, "rb");
-    if (!f) {  /* DirectX DLLs may sit in redist/, any case */
-        static const char *const k_dirs[] = {"redist/", "Redist/", "REDIST/", NULL};
-        char alt[512];
-        for (int i = 0; !f && k_dirs[i]; i++) {
-            snprintf(alt, sizeof alt, "%s%s", k_dirs[i], path);
-            f = fopen(alt, "rb");
-            if (!f && !strcasecmp(path, "d3dx9_43.dll")) {
-                snprintf(alt, sizeof alt, "%sD3DX9_43.dll", k_dirs[i]);
-                f = fopen(alt, "rb");
+        static const char *const k_exes[] = {"TESV_unpacked.exe", "TESV.exe.unpacked.exe", "TESV.exe", NULL};
+        char fallback[512] = "";
+        for (int i = 0; k_exes[i]; i++) {
+            char cand[512];
+            if (!find_file_ci(k_exes[i], 0, cand, sizeof cand)) continue;
+            if (!fallback[0]) snprintf(fallback, sizeof fallback, "%s", cand);
+            if (pe_is_unpacked_x86(cand)) {
+                snprintf(resolved, sizeof resolved, "%s", cand);
+                break;
             }
         }
+        if (!resolved[0] && fallback[0]) snprintf(resolved, sizeof resolved, "%s", fallback);
+        if (resolved[0]) {
+            f = fopen(resolved, "rb");
+            if (f) LOG("using %s", resolved);
+        }
     }
+#endif
+    if (!f && find_file_ci(path, 1, resolved, sizeof resolved)) f = fopen(resolved, "rb");
+    if (!f) { snprintf(resolved, sizeof resolved, "%s", path); f = fopen(path, "rb"); }
     if (!f) rt_fatal("cannot open %s", path);
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n);
-    if (fread(buf, 1, n, f) != (size_t)n) rt_fatal("short read %s", path);
+    if (fread(buf, 1, n, f) != (size_t)n) rt_fatal("short read %s", resolved);
     fclose(f);
+    if (n < 0x40 || buf[0] != 'M' || buf[1] != 'Z') rt_fatal("%s is not a PE file", resolved);
     uint32_t pe = rd32(buf + 0x3C);
-    if (rd32(buf + pe) != 0x4550) rt_fatal("not a PE file");
+    if ((long)(pe + 24) > n || rd32(buf + pe) != 0x4550) rt_fatal("%s is not a PE file", resolved);
+    uint16_t machine = rd16(buf + pe + 4);
     uint16_t nsec = rd16(buf + pe + 6);
+    uint32_t timestamp = rd32(buf + pe + 8);
     uint16_t optsz = rd16(buf + pe + 20);
     const uint8_t *opt = buf + pe + 24;
+    uint16_t magic = rd16(opt);
+    if (machine == 0x8664u || magic == 0x020Bu)
+        rt_fatal("%s is a 64-bit executable (e.g. Skyrim Special/Anniversary Edition / GOG). "
+                 "This port only supports 32-bit x86 Skyrim (2011) TESV.exe.", resolved);
+    if (machine != 0x014Cu || magic != 0x010Bu)
+        rt_fatal("%s is not a 32-bit x86 PE32 executable (machine=0x%04x magic=0x%04x).", resolved, machine, magic);
     uint32_t pref = rd32(opt + 28);
     uint32_t base = want_base ? want_base : pref;
     uint32_t entry = rd32(opt + 16) ? base + rd32(opt + 16) : 0;
@@ -96,8 +159,8 @@ static uint32_t load_pe(const char *path, uint32_t want_base, const char *modnam
     const uint8_t *sec = opt + optsz;
     for (int i = 0; i < nsec; i++)
         if (!memcmp(opt + optsz + 40 * i, ".bind", 6))
-            rt_fatal("%s is the Steam-protected exe (SteamStub). Use the unpacked TESV.exe from the port "
-                     "folder instead (or run Steamless on it).", path);
+            rt_fatal("%s is SteamStub-protected (.bind). Provide an unpacked or DRM-free TESV.exe "
+                     "(e.g. run Steamless on Steam's TESV.exe).", resolved);
     for (int i = 0; i < nsec; i++, sec += 40) {
         uint32_t vsz = rd32(sec + 8), va = rd32(sec + 12), rawsz = rd32(sec + 16), raw = rd32(sec + 20);
         uint32_t cp = rawsz < vsz ? rawsz : vsz;
@@ -153,8 +216,13 @@ static uint32_t load_pe(const char *path, uint32_t want_base, const char *modnam
     free(buf);
     extern void rt_module_add(const char *, uint32_t);
     rt_module_add(modname, base);
-    LOG("loaded %s at %08x: entry %08x image %08x", path, base, entry, image_size);
+    LOG("loaded %s at %08x: entry %08x image %08x ts %08x", resolved, base, entry, image_size, timestamp);
     if (!strcmp(modname, GAME_EXE)) {
+#ifdef GAME_SKYRIM
+        if (entry != SKYRIM_BUILD_PE_ENTRY || timestamp != SKYRIM_BUILD_PE_TIMESTAMP)
+            LOG("warning: %s PE fingerprint (entry %08x ts %08x) differs from recompiled build (entry %08x ts %08x)",
+                resolved, entry, timestamp, SKYRIM_BUILD_PE_ENTRY, SKYRIM_BUILD_PE_TIMESTAMP);
+#endif
         g_entry = entry;
         g_image_size = image_size;
         if (tls_rva && tls_size) {
@@ -303,26 +371,7 @@ void rt_altstack(void) {}
 
 /* Fails with a message naming exactly what is missing from the game folder. */
 static int file_present(const char *name) {
-    static const char *const k_dirs[] = {"", "redist/", "Redist/", "REDIST/", NULL};
-    char lower[256];
-    snprintf(lower, sizeof lower, "%s", name);
-    for (char *q = lower; *q; q++) *q = (char)tolower((unsigned char)*q);
-    for (int i = 0; k_dirs[i]; i++) {
-        char p[512];
-        snprintf(p, sizeof p, "%s%s", k_dirs[i], name);
-        if (!access(p, R_OK)) return 1;
-        snprintf(p, sizeof p, "%s%s", k_dirs[i], lower);
-        if (!access(p, R_OK)) return 1;
-        /* any case: scan the folder */
-        DIR *d = opendir(k_dirs[i][0] ? k_dirs[i] : ".");
-        if (!d) continue;
-        struct dirent *de;
-        int hit = 0;
-        while ((de = readdir(d)) && !hit) hit = !strcasecmp(de->d_name, name);
-        closedir(d);
-        if (hit) return 1;
-    }
-    return 0;
+    return find_file_ci(name, 1, NULL, 0);
 }
 
 static void check_game_dir(void) {
@@ -344,11 +393,18 @@ static void check_game_dir(void) {
                  GAME_TITLE " install folder into it.", g_game_dir, why, strerror(e));
     }
 #ifdef GAME_SKYRIM
-    static const char *const k_need[] = {GAME_EXE, DLL_D3DX9, DLL_EXTRA, "X3DAudio1_7.dll", "Data", NULL};
+    static const char *const k_need[] = {DLL_D3DX9, DLL_EXTRA, "X3DAudio1_7.dll", "Data", NULL};
 #else
     static const char *const k_need[] = {GAME_EXE, DLL_D3DX9, DLL_EXTRA, NULL};
 #endif
     char missing[1024] = "";
+#ifdef GAME_SKYRIM
+    if (!find_file_ci("TESV_unpacked.exe", 0, NULL, 0) &&
+        !find_file_ci("TESV.exe.unpacked.exe", 0, NULL, 0) &&
+        !find_file_ci(GAME_EXE, 0, NULL, 0)) {
+        strncat(missing, "TESV.exe (or TESV_unpacked.exe)", sizeof missing - strlen(missing) - 1);
+    }
+#endif
     for (int i = 0; k_need[i]; i++)
         if (k_need[i][0] && !file_present(k_need[i])) {
             if (missing[0]) strncat(missing, ", ", sizeof missing - strlen(missing) - 1);
@@ -363,7 +419,18 @@ static void check_game_dir(void) {
     if (d) closedir(d);
 #ifdef GAME_SKYRIM
     {   /* 0.2: report whether the data folder is readable (0.1 found no archives on a phone) */
-        static const char *const k_probe[] = {"Data", "Data/Skyrim.esm", "Data/Skyrim - Misc.bsa", NULL};
+        char data_dir[256] = "Data", esm_path[512] = "Data/Skyrim.esm";
+        find_file_ci("Data", 0, data_dir, sizeof data_dir);
+        DIR *dd = opendir(data_dir);
+        int n = 0;
+        for (struct dirent *de; dd && (de = readdir(dd));) {
+            if (n++ < 40) LOG("  %s/%s", data_dir, de->d_name);
+            if (!strcasecmp(de->d_name, "Skyrim.esm"))
+                snprintf(esm_path, sizeof esm_path, "%s/%s", data_dir, de->d_name);
+        }
+        LOG("Data listing (%s): %s, %d entries", data_dir, dd ? "ok" : strerror(errno), n);
+        if (dd) closedir(dd);
+        const char *k_probe[] = {data_dir, esm_path, "Data/Skyrim - Misc.bsa", NULL};
         for (int i = 0; k_probe[i]; i++) {
             struct stat st;
             int s = stat(k_probe[i], &st), e1 = errno;
@@ -372,16 +439,11 @@ static void check_game_dir(void) {
                 fd < 0 ? "FAIL " : "ok", fd < 0 ? strerror(e2) : "", s ? -1LL : (long long)st.st_size);
             if (fd >= 0) close(fd);
         }
-        DIR *dd = opendir("Data");
-        int n = 0;
-        for (struct dirent *de; dd && (de = readdir(dd));) if (n++ < 40) LOG("  Data/%s", de->d_name);
-        LOG("Data listing: %s, %d entries", dd ? "ok" : strerror(errno), n);
-        if (dd) closedir(dd);
-        int fd = open("Data/Skyrim.esm", O_RDONLY);
+        int fd = open(esm_path, O_RDONLY);
         if (fd < 0)
-            rt_fatal("cannot read %s/Data/Skyrim.esm: %s. Keep the game files outside Android/data "
+            rt_fatal("cannot read %s/%s: %s. Keep the game files outside Android/data "
                      "(for example Internal storage/Skyrim), allow file access in the launcher and choose that folder.",
-                     g_game_dir, strerror(errno));
+                     g_game_dir, esm_path, strerror(errno));
         close(fd);
     }
     dats = 1;  /* Skyrim keeps its data in Data (esm + bsa files) */

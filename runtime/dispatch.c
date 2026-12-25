@@ -2,6 +2,9 @@
 /* Indirect call/jump dispatch, host<->guest call bridging, and traps. */
 #include "rt.h"
 #include "rt_table.h"
+#ifdef GAME_SKYRIM
+#include "skyrim_build_defaults.h"
+#endif
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -136,7 +139,7 @@ static void *wd_thread(void *arg) {
                     i, g_wd[i].tid, g_wd[i].gtid, g_wd[i].name ? g_wd[i].name : "-", g_wd[i].ret, g_wd[i].calls,
                     still[i] >= 10 ? " (idle)" : "", e, ok ? M32(e) : 0, ok ? M32(e + 4) : 0);
 #ifdef GAME_SKYRIM
-                if (g_wd[i].ret == 0x5A1A30u) {  /* task wait loop: arg0 -> task, ebx = manager */
+                if (SKYRIM_BUILD_PE_TIMESTAMP == 0x51437CE5u && g_wd[i].ret == 0x5A1A30u) {  /* task wait loop: arg0 -> task, ebx = manager */
                     uint32_t fr = g_wd[i].esp + 8, pp = M32(fr + 0x18), t = pp >= 0x10000 ? M32(pp) : 0;
                     LOG("    waits on task %08x (%s) state %08x, arg1 %d, manager %08x (%s), flag %d", t, rtti_name(t),
                         t >= 0x10000 ? M32(t + 0x10) : 0, M8(fr + 0x1C), g_wd[i].ebx, rtti_name(g_wd[i].ebx), M8(0x1B41078));
@@ -146,7 +149,9 @@ static void *wd_thread(void *arg) {
         }
 #ifndef __ANDROID__
         if (tick == 26) {
-            LOG("io guard 0x1B97ED8 = %d", M8(0x1B97ED8));
+#ifdef GAME_SKYRIM
+            if (SKYRIM_BUILD_PE_TIMESTAMP == 0x51437CE5u) LOG("io guard 0x1B97ED8 = %d", M8(0x1B97ED8));
+#endif
             signal(SIGUSR2, wd_bt);
             for (int i = 0; i < n; i++)
                 if (still[i] < 10) { pthread_kill(g_wd[i].th, SIGUSR2); usleep(200000); }
