@@ -1139,7 +1139,6 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         if (!importingMod) {
             if (path != null && new File(path).isDirectory()) {
                 File gameDir = new File(path);
-                ModManager.migrateLegacyLooseMods(gameDir);
                 modPackages = ModManager.scanModPackages(gameDir);
                 plugins = ModManager.scanPlugins(gameDir, modPackages);
             } else {

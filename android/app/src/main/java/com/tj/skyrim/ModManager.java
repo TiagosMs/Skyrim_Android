@@ -97,6 +97,16 @@ public final class ModManager {
         return new File(gameDir, "port/mods");
     }
 
+    public static void ensureNoMedia(File dir) {
+        if (dir == null) return;
+        try {
+            dir.mkdirs();
+            File nm = new File(dir, ".nomedia");
+            if (!nm.exists()) nm.createNewFile();
+        } catch (Exception ignored) {
+        }
+    }
+
     private static int u16(byte[] b, int o) {
         return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
     }
@@ -336,6 +346,7 @@ public final class ModManager {
 
     public static void saveModPackages(File gameDir, List<ModPackage> pkgs) throws Exception {
         if (gameDir == null) return;
+        ensureNoMedia(modsRoot(gameDir));
         StringBuilder sb = new StringBuilder();
         for (ModPackage mp : pkgs) {
             sb.append(mp.enabled ? '+' : '-').append(mp.id).append("\n");
@@ -532,7 +543,7 @@ public final class ModManager {
     public static ImportResult importModUris(ContentResolver cr, List<Uri> uris, File gameDir,
                                              File cacheDir, ProgressCallback cb) throws Exception {
         File root = modsRoot(gameDir);
-        root.mkdirs();
+        ensureNoMedia(root);
 
         String firstName = queryDisplayName(cr, uris.get(0));
         if (firstName == null || firstName.isEmpty()) firstName = "mod_" + System.currentTimeMillis();
@@ -607,6 +618,7 @@ public final class ModManager {
         if (files.isEmpty()) throw new IllegalArgumentException("Pasta vazia: " + srcDir.getName());
 
         String modId = sanitizeModId(srcDir.getName());
+        ensureNoMedia(modsRoot(gameDir));
         File modDir = new File(modsRoot(gameDir), modId);
         modDir.mkdirs();
 
