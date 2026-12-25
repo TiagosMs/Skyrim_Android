@@ -28,9 +28,10 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-/* Skyrim (2011) plugin (.esm / .esp) discovery, TES4 header parsing, load-order
- * management (Plugins.txt + loadorder.txt) and fast background .zip / loose-file /
- * folder mod importing. */
+/* Virtual Mod Organizer (port/mods/<mod>/) + Skyrim (2011) plugin (.esm/.esp)
+ * load-order manager. All imported mods (voices, textures, UI, translations,
+ * hair, plugins) live isolated under port/mods/ and are toggled in 1 ms via
+ * port/mods/mods.txt read by runtime/kernel32.c's VFS overlay. */
 public final class ModManager {
     private static final List<String> CANONICAL_ORDER = Arrays.asList(
             "skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"
@@ -40,11 +41,27 @@ public final class ModManager {
         void onProgress(String message);
     }
 
+    public static final class ModPackage {
+        public final String id;           // folder name inside port/mods/
+        public String displayName;
+        public boolean enabled;
+        public int fileCount;
+        public final List<String> tags = new ArrayList<>(); // Áudio, Texturas, Meshes, UI, Tradução, Plugins
+        public final List<String> pluginFiles = new ArrayList<>();
+
+        public ModPackage(String id) {
+            this.id = id;
+            this.displayName = id.replace('_', ' ');
+        }
+    }
+
     public static final class ImportResult {
         public final String summary;
+        public final String modId;
         public final List<String> addedPlugins;
-        public ImportResult(String summary, List<String> addedPlugins) {
+        public ImportResult(String summary, String modId, List<String> addedPlugins) {
             this.summary = summary;
+            this.modId = modId;
             this.addedPlugins = addedPlugins;
         }
     }
@@ -52,12 +69,13 @@ public final class ModManager {
     public static final class Plugin {
         public final String fileName;
         public final long fileSize;
+        public String sourceMod = "";   // empty = base Data/, otherwise mod display name
         public boolean enabled;
         public boolean isMaster;        // TES4 ESM flag (0x01) or .esm extension
         public boolean isOfficial;      // Base game / official DLC
         public boolean isLocked;        // Skyrim.esm cannot be disabled
         public boolean isHighResPack;   // HighResTexturePack01-03.esp
-        public boolean hasBsa;          // Paired <basename>.bsa present in Data/
+        public boolean hasBsa;          // Paired <basename>.bsa present
         public int formVersion;         // 43 = LE (2011), 44 = SE/AE
         public String author = "";
         public String description = "";
@@ -75,6 +93,10 @@ public final class ModManager {
         }
     }
 
+    public static File modsRoot(File gameDir) {
+        return new File(gameDir, "port/mods");
+    }
+
     private static int u16(byte[] b, int o) {
         return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
     }
@@ -90,8 +112,16 @@ public final class ModManager {
         return new String(b, o, Math.max(0, end - o), StandardCharsets.ISO_8859_1).trim();
     }
 
-    /* Reads only the leading TES4 header record to extract ESM flag, Form version,
-     * author (CNAM), description (SNAM) and master dependencies (MAST). */
+    private static int readFully(InputStream in, byte[] dst, int len) throws Exception {
+        int off = 0;
+        while (off < len) {
+            int n = in.read(dst, off, len - off);
+            if (n <= 0) break;
+            off += n;
+        }
+        return off;
+    }
+
     private static void parseTes4Header(File f, Plugin p) {
         try (InputStream in = new FileInputStream(f)) {
             byte[] hdr = new byte[24];
@@ -124,16 +154,6 @@ public final class ModManager {
         }
     }
 
-    private static int readFully(InputStream in, byte[] dst, int len) throws Exception {
-        int off = 0;
-        while (off < len) {
-            int n = in.read(dst, off, len - off);
-            if (n <= 0) break;
-            off += n;
-        }
-        return off;
-    }
-
     private static File findCi(File dir, String name) {
         if (dir == null || !dir.isDirectory()) return null;
         File f = new File(dir, name);
@@ -161,31 +181,208 @@ public final class ModManager {
         return out;
     }
 
+    private static void writeUtf8(File f, String content) throws Exception {
+        File parent = f.getParentFile();
+        if (parent != null) parent.mkdirs();
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(f), StandardCharsets.UTF_8)) {
+            w.write(content);
+        }
+    }
+
+    private static String sanitizeModId(String raw) {
+        String base = raw;
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) {
+            String ext = base.substring(dot).toLowerCase(Locale.US);
+            if (ext.equals(".zip") || ext.equals(".esp") || ext.equals(".esm") || ext.equals(".bsa")) {
+                base = base.substring(0, dot);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < base.length() && sb.length() < 48; i++) {
+            char c = base.charAt(i);
+            if (Character.isLetterOrDigit(c) || c == '-' || c == '_') sb.append(c);
+            else if (c == ' ' || c == '.') sb.append('_');
+        }
+        String out = sb.toString().replaceAll("_+", "_").replaceAll("^_|_$", "");
+        return out.isEmpty() ? "mod_" + System.currentTimeMillis() : out;
+    }
+
+    /* Instant O(1) migration of previously loose-extracted non-vanilla Data/sound/
+     * (e.g. a PT-BR dubbing mod imported before VFS) into port/mods/Dublagem_Vozes/. */
+    public static void migrateLegacyLooseMods(File gameDir) {
+        if (gameDir == null || !gameDir.isDirectory()) return;
+        File dataDir = findCi(gameDir, "Data");
+        if (dataDir == null || !dataDir.isDirectory()) return;
+        File looseSound = findCi(dataDir, "sound");
+        if (looseSound == null || !looseSound.isDirectory()) return;
+        File root = modsRoot(gameDir);
+        File targetMod = new File(root, "Dublagem_Vozes");
+        if (targetMod.exists()) return;
+        targetMod.mkdirs();
+        File dstSound = new File(targetMod, "sound");
+        if (looseSound.renameTo(dstSound)) {
+            try {
+                writeModMeta(targetMod, "Dublagem / Vozes (Data/sound)", -1);
+                List<ModPackage> pkgs = scanModPackages(gameDir);
+                for (ModPackage mp : pkgs) if (mp.id.equals("Dublagem_Vozes")) mp.enabled = true;
+                saveModPackages(gameDir, pkgs);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static void writeModMeta(File modDir, String displayName, int fileCount) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("name=").append(displayName).append("\n");
+            if (fileCount >= 0) sb.append("files=").append(fileCount).append("\n");
+            writeUtf8(new File(modDir, ".modmeta"), sb.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void inspectModPackage(File dir, ModPackage mp) {
+        File meta = new File(dir, ".modmeta");
+        if (meta.isFile()) {
+            for (String line : readLines(meta)) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String k = line.substring(0, eq).trim();
+                String v = line.substring(eq + 1).trim();
+                if (k.equals("name") && !v.isEmpty()) mp.displayName = v;
+                else if (k.equals("files")) {
+                    try { mp.fileCount = Integer.parseInt(v); } catch (Exception ignored) {}
+                }
+            }
+        }
+        File[] top = dir.listFiles();
+        if (top == null) return;
+        Set<String> tagSet = new HashSet<>();
+        for (File f : top) {
+            String lo = f.getName().toLowerCase(Locale.US);
+            if (lo.equals(".modmeta")) continue;
+            if (f.isDirectory()) {
+                if (lo.equals("sound") || lo.equals("music")) tagSet.add("Áudio/Vozes");
+                else if (lo.equals("textures")) tagSet.add("Texturas");
+                else if (lo.equals("meshes")) tagSet.add("Meshes");
+                else if (lo.equals("interface")) tagSet.add("UI");
+                else if (lo.equals("strings")) tagSet.add("Tradução");
+                else if (lo.equals("scripts")) tagSet.add("Scripts");
+            } else if (f.isFile()) {
+                if (lo.endsWith(".esp") || lo.endsWith(".esm")) {
+                    mp.pluginFiles.add(f.getName());
+                    tagSet.add("Plugin");
+                } else if (lo.endsWith(".bsa")) {
+                    tagSet.add("BSA");
+                }
+            }
+        }
+        mp.tags.clear();
+        mp.tags.addAll(tagSet);
+        Collections.sort(mp.tags);
+    }
+
+    /* Lists all mod packages under port/mods/ with enabled state from port/mods/mods.txt. */
+    public static List<ModPackage> scanModPackages(File gameDir) {
+        List<ModPackage> out = new ArrayList<>();
+        if (gameDir == null || !gameDir.isDirectory()) return out;
+        File root = modsRoot(gameDir);
+        if (!root.isDirectory()) return out;
+
+        File[] children = root.listFiles();
+        if (children == null) return out;
+        Map<String, File> dirs = new LinkedHashMap<>();
+        for (File f : children) {
+            if (f.isDirectory() && !f.getName().startsWith(".")) dirs.put(f.getName(), f);
+        }
+
+        // Read saved priority & enabled state from port/mods/mods.txt (+name or -name)
+        Set<String> placed = new HashSet<>();
+        File listFile = new File(root, "mods.txt");
+        if (listFile.isFile()) {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(listFile), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.length() < 2) continue;
+                    char prefix = line.charAt(0);
+                    if (prefix != '+' && prefix != '-') continue;
+                    String id = line.substring(1).trim();
+                    File d = dirs.get(id);
+                    if (d != null && placed.add(id)) {
+                        ModPackage mp = new ModPackage(id);
+                        mp.enabled = (prefix == '+');
+                        inspectModPackage(d, mp);
+                        out.add(mp);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Add any newly discovered folders as enabled at the bottom
+        List<String> extra = new ArrayList<>();
+        for (String id : dirs.keySet()) if (!placed.contains(id)) extra.add(id);
+        Collections.sort(extra, String.CASE_INSENSITIVE_ORDER);
+        for (String id : extra) {
+            ModPackage mp = new ModPackage(id);
+            mp.enabled = true;
+            inspectModPackage(dirs.get(id), mp);
+            out.add(mp);
+        }
+        return out;
+    }
+
+    public static void saveModPackages(File gameDir, List<ModPackage> pkgs) throws Exception {
+        if (gameDir == null) return;
+        StringBuilder sb = new StringBuilder();
+        for (ModPackage mp : pkgs) {
+            sb.append(mp.enabled ? '+' : '-').append(mp.id).append("\n");
+        }
+        writeUtf8(new File(modsRoot(gameDir), "mods.txt"), sb.toString());
+    }
+
+    public static void deleteModPackage(File gameDir, String modId) {
+        if (gameDir == null || modId == null || modId.contains("..") || modId.contains("/")) return;
+        deleteRecursive(new File(modsRoot(gameDir), modId));
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursive(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
     private static File pluginsFile(File gameDir, boolean localAppData, String fileName) {
         String rel = localAppData ? "port/save/AppData/Local/Skyrim" : "port/save/Documents/Skyrim";
         return new File(new File(gameDir, rel), fileName);
     }
 
-    public static List<Plugin> scanPlugins(File gameDir) {
+    /* Scans .esm/.esp from vanilla Data/ PLUS all currently ENABLED mod packages. */
+    public static List<Plugin> scanPlugins(File gameDir, List<ModPackage> modPackages) {
         List<Plugin> result = new ArrayList<>();
         if (gameDir == null || !gameDir.isDirectory()) return result;
-        File dataDir = findCi(gameDir, "Data");
-        if (dataDir == null || !dataDir.isDirectory()) return result;
-        File[] files = dataDir.listFiles();
-        if (files == null) return result;
 
         Set<String> bsaBases = new HashSet<>();
         Map<String, Plugin> byLower = new LinkedHashMap<>();
-        for (File f : files) {
-            if (!f.isFile()) continue;
-            String name = f.getName();
-            String lo = name.toLowerCase(Locale.US);
-            if (lo.endsWith(".bsa")) {
-                bsaBases.add(lo.substring(0, lo.length() - 4));
-            } else if (lo.endsWith(".esm") || lo.endsWith(".esp")) {
-                Plugin p = new Plugin(name, f.length());
-                parseTes4Header(f, p);
-                byLower.put(lo, p);
+
+        // 1. Base Data/
+        File dataDir = findCi(gameDir, "Data");
+        if (dataDir != null && dataDir.isDirectory()) {
+            scanPluginDir(dataDir, "", bsaBases, byLower);
+        }
+        // 2. Active mod packages (in priority order; later overrides earlier)
+        if (modPackages != null) {
+            File root = modsRoot(gameDir);
+            for (ModPackage mp : modPackages) {
+                if (!mp.enabled) continue;
+                File mdir = new File(root, mp.id);
+                if (mdir.isDirectory()) scanPluginDir(mdir, mp.displayName, bsaBases, byLower);
             }
         }
         for (Plugin p : byLower.values()) {
@@ -228,9 +425,12 @@ public final class ModManager {
             if (p.isLocked) {
                 p.enabled = true;
             } else if (hadPluginsFile) {
-                p.enabled = activeSet.contains(lo);
+                // New plugins coming from an enabled mod default to ON if never seen in loadorder
+                boolean wasInOrder = false;
+                for (String s : savedOrder) if (s.equalsIgnoreCase(p.fileName)) { wasInOrder = true; break; }
+                p.enabled = activeSet.contains(lo) || (!wasInOrder && !p.sourceMod.isEmpty());
             } else {
-                p.enabled = CANONICAL_ORDER.contains(lo);
+                p.enabled = CANONICAL_ORDER.contains(lo) || !p.sourceMod.isEmpty();
             }
         }
         for (int i = 1; i < result.size(); i++) {
@@ -242,6 +442,24 @@ public final class ModManager {
         }
         validateMasters(result);
         return result;
+    }
+
+    private static void scanPluginDir(File dir, String sourceMod, Set<String> bsaBases, Map<String, Plugin> byLower) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            String lo = name.toLowerCase(Locale.US);
+            if (lo.endsWith(".bsa")) {
+                bsaBases.add(lo.substring(0, lo.length() - 4));
+            } else if (lo.endsWith(".esm") || lo.endsWith(".esp")) {
+                Plugin p = new Plugin(name, f.length());
+                p.sourceMod = sourceMod;
+                parseTes4Header(f, p);
+                byLower.put(lo, p);
+            }
+        }
     }
 
     private static int compareCanonical(Plugin a, Plugin b) {
@@ -301,16 +519,8 @@ public final class ModManager {
         for (boolean local : new boolean[]{true, false}) {
             File pf = pluginsFile(gameDir, local, "Plugins.txt");
             File lf = pluginsFile(gameDir, local, "loadorder.txt");
-            File parent = pf.getParentFile();
-            if (parent != null) parent.mkdirs();
             writeUtf8(pf, active.toString());
             writeUtf8(lf, order.toString());
-        }
-    }
-
-    private static void writeUtf8(File f, String content) throws Exception {
-        try (Writer w = new OutputStreamWriter(new FileOutputStream(f), StandardCharsets.UTF_8)) {
-            w.write(content);
         }
     }
 
@@ -318,57 +528,77 @@ public final class ModManager {
         if (cb != null) cb.onProgress(msg);
     }
 
-    /* Imports one or more URIs (.zip, .esp, .esm, .bsa) into <game>/Data/ using a
-     * background-safe single-pass ZipFile extraction (zero double decompression). */
+    /* Imports .zip or loose .esp/.esm/.bsa into an isolated folder under port/mods/<modId>/ */
     public static ImportResult importModUris(ContentResolver cr, List<Uri> uris, File gameDir,
                                              File cacheDir, ProgressCallback cb) throws Exception {
-        File dataDir = findCi(gameDir, "Data");
-        if (dataDir == null) {
-            dataDir = new File(gameDir, "Data");
-            dataDir.mkdirs();
+        File root = modsRoot(gameDir);
+        root.mkdirs();
+
+        String firstName = queryDisplayName(cr, uris.get(0));
+        if (firstName == null || firstName.isEmpty()) firstName = "mod_" + System.currentTimeMillis();
+        String firstLo = firstName.toLowerCase(Locale.US);
+
+        // Single .zip -> its own named mod package
+        if (uris.size() == 1 && !firstLo.endsWith(".esp") && !firstLo.endsWith(".esm") && !firstLo.endsWith(".bsa")) {
+            if (firstLo.endsWith(".7z") || firstLo.endsWith(".rar")) {
+                throw new IllegalArgumentException(firstName + ": formato .7z/.rar não suportado nativamente. "
+                        + "Extraia com ZArchiver e use 'Importar Pasta'.");
+            }
+            String modId = sanitizeModId(firstName);
+            File modDir = new File(root, modId);
+            modDir.mkdirs();
+            ImportResult r = extractModZip(cr, uris.get(0), modDir, cacheDir, firstName, modId, cb);
+            return r;
         }
+
+        // One or more loose files (.esp + .bsa, etc.) -> grouped into a mod package named after first plugin
+        String pkgTitle = firstName;
+        for (Uri u : uris) {
+            String n = queryDisplayName(cr, u);
+            if (n != null && (n.toLowerCase(Locale.US).endsWith(".esp") || n.toLowerCase(Locale.US).endsWith(".esm"))) {
+                pkgTitle = n;
+                break;
+            }
+        }
+        String modId = sanitizeModId(pkgTitle);
+        File modDir = new File(root, modId);
+        modDir.mkdirs();
+
         List<String> addedPlugins = new ArrayList<>();
-        List<String> notes = new ArrayList<>();
+        int count = 0;
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
             String name = queryDisplayName(cr, uri);
-            if (name == null || name.isEmpty()) name = "mod_" + (i + 1);
+            if (name == null || name.isEmpty()) name = "arquivo_" + (i + 1);
             String lo = name.toLowerCase(Locale.US);
             if (lo.endsWith(".7z") || lo.endsWith(".rar")) {
-                throw new IllegalArgumentException(name + ": formato .7z/.rar não suportado nativamente no Android. "
-                        + "Extraia com ZArchiver e use 'Importar Pasta' ou converta para .zip.");
+                throw new IllegalArgumentException(name + ": extraia com ZArchiver e use 'Importar Pasta'.");
             }
-            if (lo.endsWith(".esp") || lo.endsWith(".esm") || lo.endsWith(".bsa")) {
-                report(cb, "Copiando " + name + "...");
-                File dst = new File(dataDir, new File(name).getName());
-                try (InputStream in = cr.openInputStream(uri);
-                     FileOutputStream out = new FileOutputStream(dst)) {
-                    if (in == null) throw new IllegalStateException("Não foi possível abrir " + name);
-                    copyStream(in, out);
-                }
-                if (lo.endsWith(".esp") || lo.endsWith(".esm")) addedPlugins.add(dst.getName());
-                notes.add(dst.getName());
-            } else {
-                // Treat as ZIP (verify magic bytes before unpacking)
-                ImportResult r = extractModZip(cr, uri, dataDir, cacheDir, name, cb);
+            if (lo.endsWith(".zip")) {
+                ImportResult r = extractModZip(cr, uri, modDir, cacheDir, name, modId, cb);
                 addedPlugins.addAll(r.addedPlugins);
-                notes.add(r.summary);
+                count++;
+                continue;
             }
+            report(cb, "Copiando " + name + "...");
+            File dst = new File(modDir, new File(name).getName());
+            try (InputStream in = cr.openInputStream(uri);
+                 FileOutputStream out = new FileOutputStream(dst)) {
+                if (in == null) throw new IllegalStateException("Não foi possível abrir " + name);
+                copyStream(in, out);
+            }
+            count++;
+            if (lo.endsWith(".esp") || lo.endsWith(".esm")) addedPlugins.add(dst.getName());
         }
-        return new ImportResult(String.join(" · ", notes), addedPlugins);
+        writeModMeta(modDir, modId.replace('_', ' '), count);
+        return new ImportResult(modId.replace('_', ' ') + ": " + count + " arquivo(s)", modId, addedPlugins);
     }
 
-    /* Imports an already-extracted mod folder (e.g. extracted via ZArchiver) into Data/. */
+    /* Imports an already-extracted mod folder into port/mods/<modId>/ */
     public static ImportResult importModFolder(File srcDir, File gameDir, ProgressCallback cb) throws Exception {
         if (srcDir == null || !srcDir.isDirectory()) {
             throw new IllegalArgumentException("Pasta do mod não encontrada.");
         }
-        File dataDir = findCi(gameDir, "Data");
-        if (dataDir == null) {
-            dataDir = new File(gameDir, "Data");
-            dataDir.mkdirs();
-        }
-        // If the chosen folder contains a nested Data/ subfolder, copy from inside it
         File innerData = findCi(srcDir, "Data");
         File root = (innerData != null && innerData.isDirectory()) ? innerData : srcDir;
 
@@ -376,9 +606,13 @@ public final class ModManager {
         collectFiles(root, files);
         if (files.isEmpty()) throw new IllegalArgumentException("Pasta vazia: " + srcDir.getName());
 
+        String modId = sanitizeModId(srcDir.getName());
+        File modDir = new File(modsRoot(gameDir), modId);
+        modDir.mkdirs();
+
         String basePath = root.getCanonicalPath();
         if (!basePath.endsWith(File.separator)) basePath += File.separator;
-        String canonData = dataDir.getCanonicalPath() + File.separator;
+        String canonMod = modDir.getCanonicalPath() + File.separator;
 
         int copied = 0;
         List<String> addedPlugins = new ArrayList<>();
@@ -390,8 +624,8 @@ public final class ModManager {
             String rlo = rel.replace('\\', '/').toLowerCase(Locale.US);
             if (rlo.startsWith("fomod/") || rlo.startsWith("__macosx/")) continue;
 
-            File dst = new File(dataDir, rel);
-            if (!dst.getCanonicalPath().startsWith(canonData)) continue;
+            File dst = new File(modDir, rel);
+            if (!dst.getCanonicalPath().startsWith(canonMod)) continue;
             File parent = dst.getParentFile();
             if (parent != null) parent.mkdirs();
             try (FileInputStream in = new FileInputStream(f); FileOutputStream out = new FileOutputStream(dst)) {
@@ -407,9 +641,9 @@ public final class ModManager {
                 report(cb, String.format(Locale.US, "Copiando pasta (%d/%d): %s", copied, files.size(), dst.getName()));
             }
         }
-        String sum = String.format(Locale.US, "%s: %d arquivo(s) copiado(s) (%d plugin)",
-                srcDir.getName(), copied, addedPlugins.size());
-        return new ImportResult(sum, addedPlugins);
+        writeModMeta(modDir, srcDir.getName(), copied);
+        String sum = String.format(Locale.US, "%s: %d arquivo(s) instalado(s)", srcDir.getName(), copied);
+        return new ImportResult(sum, modId, addedPlugins);
     }
 
     private static void collectFiles(File dir, List<File> out) {
@@ -421,8 +655,9 @@ public final class ModManager {
         }
     }
 
-    private static ImportResult extractModZip(ContentResolver cr, Uri uri, File dataDir,
-                                              File cacheDir, String zipName, ProgressCallback cb) throws Exception {
+    private static ImportResult extractModZip(ContentResolver cr, Uri uri, File modDir,
+                                              File cacheDir, String zipName, String modId,
+                                              ProgressCallback cb) throws Exception {
         File tmpZip = new File(cacheDir, "mod_import_" + System.currentTimeMillis() + ".zip");
         try {
             report(cb, "Lendo " + zipName + "...");
@@ -442,13 +677,13 @@ public final class ModManager {
                         magicGot += cp;
                         if (magicGot >= 4) {
                             if (magic[0] == '7' && magic[1] == 'z' && (magic[2] & 0xFF) == 0xBC && (magic[3] & 0xFF) == 0xAF) {
-                                throw new IllegalArgumentException(zipName + " é um arquivo 7-Zip (.7z). Extraia com ZArchiver e use 'Importar Pasta'.");
+                                throw new IllegalArgumentException(zipName + " é 7-Zip (.7z). Extraia com ZArchiver e use 'Importar Pasta'.");
                             }
                             if (magic[0] == 'R' && magic[1] == 'a' && magic[2] == 'r' && magic[3] == '!') {
-                                throw new IllegalArgumentException(zipName + " é um arquivo RAR (.rar). Extraia com ZArchiver e use 'Importar Pasta'.");
+                                throw new IllegalArgumentException(zipName + " é RAR (.rar). Extraia com ZArchiver e use 'Importar Pasta'.");
                             }
                             if (magic[0] != 'P' || magic[1] != 'K') {
-                                throw new IllegalArgumentException(zipName + " não é um arquivo ZIP válido (use .zip, .esp, .esm, .bsa ou 'Importar Pasta').");
+                                throw new IllegalArgumentException(zipName + " não é um ZIP válido (use .zip, .esp, .esm, .bsa ou 'Importar Pasta').");
                             }
                         }
                     }
@@ -465,7 +700,6 @@ public final class ModManager {
             List<String> addedPlugins = new ArrayList<>();
             int extracted = 0;
             try (ZipFile zf = new ZipFile(tmpZip)) {
-                // Instant Central Directory scan (no decompression!)
                 List<ZipEntry> fileEntries = new ArrayList<>();
                 List<String> names = new ArrayList<>();
                 Enumeration<? extends ZipEntry> en = zf.entries();
@@ -479,7 +713,7 @@ public final class ModManager {
                 if (fileEntries.isEmpty()) throw new IllegalArgumentException("Arquivo ZIP vazio: " + zipName);
 
                 String stripPrefix = detectDataPrefix(names);
-                String canonData = dataDir.getCanonicalPath() + File.separator;
+                String canonMod = modDir.getCanonicalPath() + File.separator;
                 byte[] buf = new byte[262144];
                 long lastReport = 0;
 
@@ -495,8 +729,8 @@ public final class ModManager {
                     String rlo = rel.toLowerCase(Locale.US);
                     if (rlo.startsWith("__macosx/") || rlo.startsWith("fomod/")) continue;
 
-                    File dst = new File(dataDir, rel);
-                    if (!dst.getCanonicalPath().startsWith(canonData)) continue;
+                    File dst = new File(modDir, rel);
+                    if (!dst.getCanonicalPath().startsWith(canonMod)) continue;
                     File parent = dst.getParentFile();
                     if (parent != null) parent.mkdirs();
                     try (InputStream zin = new BufferedInputStream(zf.getInputStream(e), 65536);
@@ -516,9 +750,11 @@ public final class ModManager {
                     }
                 }
             }
-            String sum = String.format(Locale.US, "%s: %d arquivo(s) extraído(s) (%d plugin)",
-                    zipName, extracted, addedPlugins.size());
-            return new ImportResult(sum, addedPlugins);
+            String display = zipName.toLowerCase(Locale.US).endsWith(".zip")
+                    ? zipName.substring(0, zipName.length() - 4) : zipName;
+            writeModMeta(modDir, display, extracted);
+            String sum = String.format(Locale.US, "%s: %d arquivo(s) instalado(s)", display, extracted);
+            return new ImportResult(sum, modId, addedPlugins);
         } finally {
             //noinspection ResultOfMethodCallIgnored
             tmpZip.delete();

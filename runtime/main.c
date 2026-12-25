@@ -514,6 +514,9 @@ int main(int argc, char **argv) {
         }
     }
     check_game_dir();
+#ifdef GAME_SKYRIM
+    { extern void rt_init_mods(void); rt_init_mods(); }
+#endif
 #ifdef GAME_MARVEL
     { extern void port_restore_defaults(void); port_restore_defaults(); }
 #endif

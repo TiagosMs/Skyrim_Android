@@ -649,10 +649,50 @@ static int bsa_open(const char *host, int *first) {
     pthread_mutex_unlock(&g_bsa_lock);
     return fd;
 }
-typedef struct { DIR *d; char dir[1024]; char pat[260]; } GFind;
+typedef struct {
+    DIR *dirs[130];
+    int ndirs, cur;
+    char pat[260];
+    char **seen;
+    int nseen, capseen;
+} GFind;
 
 static const char *k_win_game_prefix = GAME_WIN_PREFIX;
 static const char *k_win_user_prefix = "\\users\\player\\";
+
+/* Virtual mod overlay (port/mods/mods.txt): each enabled mod folder mirrors
+ * Data/ and overrides vanilla files in priority order (later entry wins). */
+#define MAX_MOD_DIRS 128
+static char g_mod_dirs[MAX_MOD_DIRS][1024];
+static size_t g_mod_dir_len[MAX_MOD_DIRS];
+static int g_nmods;
+
+void rt_init_mods(void) {
+    g_nmods = 0;
+    char listp[1100];
+    snprintf(listp, sizeof listp, "%s/port/mods/mods.txt", g_game_dir);
+    FILE *f = fopen(listp, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f) && g_nmods < MAX_MOD_DIRS) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\r' || line[l - 1] == '\n' || line[l - 1] == ' ' || line[l - 1] == '\t'))
+            line[--l] = 0;
+        if (l < 2 || line[0] != '+') continue;
+        const char *name = line + 1;
+        if (strstr(name, "..") || strchr(name, '/') || strchr(name, '\\')) continue;
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s/port/mods/%s", g_game_dir, name);
+        struct stat st;
+        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(g_mod_dirs[g_nmods], sizeof g_mod_dirs[0], "%s", dir);
+            g_mod_dir_len[g_nmods] = strlen(dir);
+            g_nmods++;
+        }
+    }
+    fclose(f);
+    LOG("vfs: %d active mod package(s) loaded from %s", g_nmods, listp);
+}
 
 /* Directory listings for case-insensitive lookups. Android's shared storage
    is slow per syscall, and the game probes thousands of missing files (the
@@ -826,6 +866,20 @@ static int resolve_ci_from(char *path, size_t prefix_len) {
 
 static int resolve_ci(char *path) { return resolve_ci_from(path, 0); }
 
+/* If (root, rel) targets inside Data/ (excluding Skyrim's bogus DATA/DATA/ probe),
+ * returns pointer to the Data-relative path (empty string for Data itself), else NULL. */
+static const char *data_rel_of(const char *root, const char *rel) {
+    if (root && root != g_game_dir) return NULL;
+    while (*rel == '\\' || *rel == '/') rel++;
+    if (strncasecmp(rel, "data", 4)) return NULL;
+    if (rel[4] == 0) return rel + 4;
+    if (rel[4] != '\\' && rel[4] != '/') return NULL;
+    const char *sub = rel + 5;
+    while (*sub == '\\' || *sub == '/') sub++;
+    if (!strncasecmp(sub, "data\\", 5) || !strncasecmp(sub, "data/", 5)) return NULL;
+    return sub;
+}
+
 int rt_host_path(const char *win, char *out, size_t outsz) {
     char tmp[1024];
     size_t n = 0;
@@ -844,6 +898,26 @@ int rt_host_path(const char *win, char *out, size_t outsz) {
     } else if (tmp[0] == '\\') {
         root = g_save_dir; /* unknown absolute path: sandbox it */
         rel = tmp + 1;
+    }
+    /* VFS mod overlay: check active mod packages (highest priority first) for Data/<subpath>. */
+    if (g_nmods > 0) {
+        const char *drel = data_rel_of(root, rel);
+        if (drel && *drel) {
+            char sub[1024];
+            size_t sl = 0;
+            for (const char *q = drel; *q && sl < sizeof sub - 1; q++)
+                sub[sl++] = (*q == '\\') ? '/' : *q;
+            while (sl > 0 && sub[sl - 1] == '/') sl--;
+            sub[sl] = 0;
+            if (sl > 0) for (int i = g_nmods - 1; i >= 0; i--) {
+                char cand[1024];
+                snprintf(cand, sizeof cand, "%s/%s", g_mod_dirs[i], sub);
+                if (resolve_ci_from(cand, g_mod_dir_len[i])) {
+                    snprintf(out, outsz, "%s", cand);
+                    return 1;
+                }
+            }
+        }
     }
     size_t prefix_len = 0;
     if (root) {
@@ -1128,22 +1202,48 @@ SHIM(CreateDirectoryA) {
     RET(ok, 2);
 }
 
+static int gfind_seen_add(GFind *g, const char *name) {
+    for (int i = 0; i < g->nseen; i++)
+        if (!strcasecmp(g->seen[i], name)) return 1;
+    if (g->nseen == g->capseen) {
+        g->capseen = g->capseen ? g->capseen * 2 : 64;
+        g->seen = realloc(g->seen, sizeof(char *) * (size_t)g->capseen);
+    }
+    g->seen[g->nseen++] = strdup(name);
+    return 0;
+}
+
+static void gfind_free(GFind *g) {
+    for (int i = 0; i < g->ndirs; i++) if (g->dirs[i]) closedir(g->dirs[i]);
+    for (int i = 0; i < g->nseen; i++) free(g->seen[i]);
+    free(g->seen);
+    free(g);
+}
+
 static int find_next(GFind *g, uint32_t out) {
-    struct dirent *de;
-    int dfd = dirfd(g->d);
-    while ((de = readdir(g->d))) {
-        if (fnmatch(g->pat, de->d_name, FNM_CASEFOLD)) continue;
-        struct stat st;
-        if (fstatat(dfd, de->d_name, &st, 0)) continue;
-        memset(MEM + out, 0, 320);
-        M32(out) = attrs_of(&st);
-        unix_to_filetime(st.st_mtime, out + 4);
-        unix_to_filetime(st.st_mtime, out + 12);
-        unix_to_filetime(st.st_mtime, out + 20);
-        M32(out + 28) = (uint32_t)((uint64_t)st.st_size >> 32);
-        M32(out + 32) = (uint32_t)st.st_size;
-        snprintf((char *)MEM + out + 44, 260, "%s", de->d_name);
-        return 1;
+    while (g->cur < g->ndirs) {
+        DIR *d = g->dirs[g->cur];
+        int dfd = dirfd(d);
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (fnmatch(g->pat, de->d_name, FNM_CASEFOLD)) continue;
+            if (g->ndirs > 1) {
+                if ((!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) && g->cur > 0) continue;
+                if (gfind_seen_add(g, de->d_name)) continue;
+            }
+            struct stat st;
+            if (fstatat(dfd, de->d_name, &st, 0)) continue;
+            memset(MEM + out, 0, 320);
+            M32(out) = attrs_of(&st);
+            unix_to_filetime(st.st_mtime, out + 4);
+            unix_to_filetime(st.st_mtime, out + 12);
+            unix_to_filetime(st.st_mtime, out + 20);
+            M32(out + 28) = (uint32_t)((uint64_t)st.st_size >> 32);
+            M32(out + 32) = (uint32_t)st.st_size;
+            snprintf((char *)MEM + out + 44, 260, "%s", de->d_name);
+            return 1;
+        }
+        g->cur++;
     }
     return 0;
 }
@@ -1162,16 +1262,65 @@ SHIM(FindFirstFileA) {
         strcpy(win_dir, ".");
     }
     if (!strcmp(pat, "*.*")) strcpy(pat, "*");
-    char host_dir[1024];
-    rt_host_path(win_dir, host_dir, sizeof host_dir);
+
     GFind *g = calloc(1, sizeof *g);
-    snprintf(g->dir, sizeof g->dir, "%s", host_dir);
     snprintf(g->pat, sizeof g->pat, "%s", pat);
-    g->d = opendir(g->dir);
-    TRACE("FindFirstFileA %s -> %s/%s%s", win, g->dir, g->pat, g->d ? "" : " (no such folder)");
-    if (!g->d || !find_next(g, ARG(1))) {
-        if (g->d) closedir(g->d);
-        free(g);
+
+    /* If searching inside Data/, merge active mod folders (highest priority first) + base Data/. */
+    char tmp[1024];
+    size_t tn = 0;
+    const char *wp = win_dir;
+    if (wp[0] && wp[1] == ':') wp += 2;
+    for (; *wp && tn < sizeof tmp - 1; wp++) tmp[tn++] = *wp == '/' ? '\\' : *wp;
+    tmp[tn] = 0;
+    const char *rel = tmp;
+    const char *root = NULL;
+    if (!strncasecmp(tmp, k_win_game_prefix, strlen(k_win_game_prefix))) {
+        root = g_game_dir;
+        rel = tmp + strlen(k_win_game_prefix);
+    } else if (!strncasecmp(tmp, k_win_user_prefix, strlen(k_win_user_prefix))) {
+        root = g_save_dir;
+        rel = tmp + strlen(k_win_user_prefix);
+    } else if (tmp[0] == '\\') {
+        root = g_save_dir;
+        rel = tmp + 1;
+    }
+
+    const char *drel = g_nmods > 0 ? data_rel_of(root, rel) : NULL;
+    if (drel != NULL) {
+        char sub[1024];
+        size_t sl = 0;
+        for (const char *q = drel; *q && sl < sizeof sub - 1; q++)
+            sub[sl++] = (*q == '\\') ? '/' : *q;
+        while (sl > 0 && sub[sl - 1] == '/') sl--;
+        sub[sl] = 0;
+        for (int i = g_nmods - 1; i >= 0 && g->ndirs < 129; i--) {
+            char cand[1024];
+            if (sl) snprintf(cand, sizeof cand, "%s/%s", g_mod_dirs[i], sub);
+            else snprintf(cand, sizeof cand, "%s", g_mod_dirs[i]);
+            if (resolve_ci_from(cand, g_mod_dir_len[i])) {
+                DIR *d = opendir(cand);
+                if (d) g->dirs[g->ndirs++] = d;
+            }
+        }
+        /* Always append vanilla Data/<subpath> last */
+        char base_dir[1024];
+        if (sl) snprintf(base_dir, sizeof base_dir, "%s/Data/%s", g_game_dir, sub);
+        else snprintf(base_dir, sizeof base_dir, "%s/Data", g_game_dir);
+        if (resolve_ci_from(base_dir, strlen(g_game_dir))) {
+            DIR *d = opendir(base_dir);
+            if (d) g->dirs[g->ndirs++] = d;
+        }
+    } else {
+        char host_dir[1024];
+        rt_host_path(win_dir, host_dir, sizeof host_dir);
+        DIR *d = opendir(host_dir);
+        if (d) g->dirs[g->ndirs++] = d;
+    }
+
+    TRACE("FindFirstFileA %s -> %d dir(s) pat=%s", win, g->ndirs, g->pat);
+    if (!g->ndirs || !find_next(g, ARG(1))) {
+        gfind_free(g);
         rt_set_last_error(c, ERROR_FILE_NOT_FOUND);
         RET(INVALID_HANDLE, 2);
     }
@@ -1185,8 +1334,7 @@ SHIM(FindNextFileA) {
 SHIM(FindClose) {
     struct HObj *s = h_slot(ARG(0));
     if (s && s->type == H_FIND) {
-        closedir(((GFind *)s->obj)->d);
-        free(s->obj);
+        gfind_free((GFind *)s->obj);
         s->type = H_FREE;
     }
     RET(1, 1);

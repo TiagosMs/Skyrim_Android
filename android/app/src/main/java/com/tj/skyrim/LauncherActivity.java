@@ -2,6 +2,7 @@ package com.tj.skyrim;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -124,9 +125,10 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private Button playButton;
     private TextView folderText, folderStatus, summaryText, diagText;
     private TextView modsSummaryText, modsAlertText;
-    private LinearLayout modsListContainer;
+    private LinearLayout modPackagesContainer, modsListContainer;
     private Button importModBtn, importModFolderBtn, disableHighResBtn;
     private TextView padStatusText, padLiveText;
+    private List<ModManager.ModPackage> modPackages = new ArrayList<>();
     private List<ModManager.Plugin> plugins = new ArrayList<>();
 
     private int[] screen() {
@@ -718,7 +720,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         actions.addView(disableHighResBtn);
         headPanel.addView(actions);
 
-        modsListContainer = makePanel(root, "Ordem de carregamento (Data/)");
+        modPackagesContainer = makePanel(root, "Mods instalados (ativar / desativar / prioridade)");
+        modsListContainer = makePanel(root, "Plugins e ordem de carga (.esm / .esp)");
         return wrapScroll(root);
     }
 
@@ -878,7 +881,13 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     }
 
     private void finishModImport(final File gameDir, final ModManager.ImportResult r) {
-        List<ModManager.Plugin> scanned = ModManager.scanPlugins(gameDir);
+        List<ModManager.ModPackage> pkgs = ModManager.scanModPackages(gameDir);
+        for (ModManager.ModPackage mp : pkgs) {
+            if (mp.id.equals(r.modId)) mp.enabled = true;
+        }
+        try { ModManager.saveModPackages(gameDir, pkgs); } catch (Exception ignored) {}
+
+        List<ModManager.Plugin> scanned = ModManager.scanPlugins(gameDir, pkgs);
         if (!r.addedPlugins.isEmpty()) {
             for (ModManager.Plugin p : scanned) {
                 for (String added : r.addedPlugins) {
@@ -887,8 +896,10 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             }
         }
         try { ModManager.saveLoadOrder(gameDir, scanned); } catch (Exception ignored) {}
+        final List<ModManager.ModPackage> finalPkgs = pkgs;
         final List<ModManager.Plugin> finalList = scanned;
         runOnUiThread(() -> {
+            modPackages = finalPkgs;
             plugins = finalList;
             setImportingState(false, "Importado: " + r.summary, COL_OK);
             renderModsList();
@@ -1127,8 +1138,12 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
 
         if (!importingMod) {
             if (path != null && new File(path).isDirectory()) {
-                plugins = ModManager.scanPlugins(new File(path));
+                File gameDir = new File(path);
+                ModManager.migrateLegacyLooseMods(gameDir);
+                modPackages = ModManager.scanModPackages(gameDir);
+                plugins = ModManager.scanPlugins(gameDir, modPackages);
             } else {
+                modPackages = new ArrayList<>();
                 plugins = new ArrayList<>();
             }
             renderModsList();
@@ -1138,6 +1153,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     }
 
     private void refreshSummary() {
+        int activePkgs = 0;
+        for (ModManager.ModPackage mp : modPackages) if (mp.enabled) activePkgs++;
         int activeMods = 0;
         for (ModManager.Plugin p : plugins) if (p.enabled) activeMods++;
         int[][] m = modes(sel("aspect"));
@@ -1146,19 +1163,21 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         String padDesc = pads.isEmpty() ? "Touch / Nenhum controle conectado" : String.join(", ", pads);
         summaryText.setText(String.format(Locale.US,
                 "Resolução: %dx%d (%s)  ·  Predefinição: %s\n"
-                + "Contador de FPS: %s  ·  Plugins ativos: %d / %d\n"
+                + "Contador de FPS: %s  ·  Mods: %d/%d  ·  Plugins: %d/%d\n"
                 + "Controle: %s",
                 mode[0], mode[1], ASPECTS[sel("aspect")], PRESETS[sel("preset")],
-                FPS_MODES[sel("fps_mode")], activeMods, plugins.size(), padDesc));
+                FPS_MODES[sel("fps_mode")], activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));
         diagText.setText(folderReady
-                ? "Executável PE32 validado · DLLs 32-bit OK · Decodificador de vozes xWMA (WMAv2/WMAPro) integrado · Plugins.txt via AppData/Local"
+                ? "Executável PE32 validado · DLLs 32-bit OK · Vozes xWMA (WMAv2/WMAPro) · Overlay VFS de Mods ativo"
                 : "Corrija as pendências acima para habilitar o botão Jogar.");
 
         // Update Mods badge on rail
-        if (plugins.isEmpty()) {
+        if (modPackages.isEmpty() && plugins.isEmpty()) {
             tabBadges[TAB_MODS].setVisibility(View.GONE);
         } else {
-            tabBadges[TAB_MODS].setText(String.valueOf(activeMods));
+            tabBadges[TAB_MODS].setText(modPackages.isEmpty()
+                    ? String.valueOf(activeMods)
+                    : activePkgs + "+" + activeMods);
             tabBadges[TAB_MODS].setTextColor(COL_GOLD_HI);
             tabBadges[TAB_MODS].setBackground(pillBg(COL_SURFACE, COL_BORDER));
             tabBadges[TAB_MODS].setVisibility(View.VISIBLE);
@@ -1195,12 +1214,31 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     }
 
     private void renderModsList() {
-        if (modsListContainer == null) return;
+        if (modsListContainer == null || modPackagesContainer == null) return;
+
+        // 1. Render installed mod packages (loose assets, dubbing, textures, UI, translations, .esp bundles)
+        modPackagesContainer.removeAllViews();
+        int activePkgs = 0;
+        if (modPackages.isEmpty()) {
+            modPackagesContainer.addView(makeText(
+                    "Nenhum mod importado ainda. Use 'Importar .zip/.esp' ou 'Importar Pasta' acima — "
+                    + "dublagens, traduções, cabelos, texturas e UI aparecem aqui para ativar/desativar sem alterar a pasta Data/.",
+                    12, COL_SUBTEXT, false));
+        } else {
+            for (int i = 0; i < modPackages.size(); i++) {
+                if (modPackages.get(i).enabled) activePkgs++;
+                if (i > 0) modPackagesContainer.addView(makeDivider());
+                modPackagesContainer.addView(buildModPackageRow(i, modPackages.get(i)));
+            }
+        }
+
+        // 2. Render .esm/.esp plugins
         modsListContainer.removeAllViews();
         if (plugins.isEmpty()) {
             modsSummaryText.setText("Nenhum arquivo .esm ou .esp encontrado em Data/.");
-            modsListContainer.addView(makeText("Escolha a pasta do Skyrim na aba Jogar ou importe um mod acima.", 13, COL_SUBTEXT, false));
+            modsListContainer.addView(makeText("Escolha a pasta do Skyrim na aba Jogar.", 13, COL_SUBTEXT, false));
             disableHighResBtn.setVisibility(View.GONE);
+            refreshSummary();
             return;
         }
 
@@ -1215,7 +1253,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             }
         }
         disableHighResBtn.setVisibility(anyHighResActive ? View.VISIBLE : View.GONE);
-        modsSummaryText.setText(String.format(Locale.US, "%d ativo(s) de %d plugin(s) em Data/", active, plugins.size()));
+        modsSummaryText.setText(String.format(Locale.US,
+                "%d/%d mod(s) instalado(s) ativo(s)  ·  %d/%d plugin(s) (.esm/.esp) ativo(s)",
+                activePkgs, modPackages.size(), active, plugins.size()));
 
         List<String> alerts = new ArrayList<>();
         if (missingCount > 0) alerts.add(missingCount + " plugin(s) com dependência (master) ausente ou fora de ordem");
@@ -1236,6 +1276,121 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             modsListContainer.addView(buildModRow(i, plugins.get(i)));
         }
         refreshSummary();
+    }
+
+    private View buildModPackageRow(final int index, final ModManager.ModPackage mp) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(54));
+        row.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+        CheckBox cb = new CheckBox(this);
+        cb.setChecked(mp.enabled);
+        cb.setMinimumWidth(dp(48));
+        cb.setMinimumHeight(dp(48));
+        cb.setFocusable(true);
+        cb.setOnCheckedChangeListener((btn, checked) -> {
+            mp.enabled = checked;
+            persistModPackagesAndRescan();
+        });
+        row.addView(cb);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(dp(4), 0, dp(8), 0);
+
+        LinearLayout titleLine = new LinearLayout(this);
+        titleLine.setOrientation(LinearLayout.HORIZONTAL);
+        titleLine.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView name = makeText(mp.displayName, 14, mp.enabled ? COL_TEXT : COL_SUBTEXT, mp.enabled);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        for (String tag : mp.tags) {
+            int col = tag.equals("Plugin") ? COL_GOLD_HI : tag.equals("Tradução") || tag.equals("Áudio/Vozes") ? COL_OK : COL_SUBTEXT;
+            addPill(titleLine, tag, col, COL_SURFACE_HI);
+        }
+        info.addView(titleLine);
+
+        StringBuilder sub = new StringBuilder();
+        sub.append(mp.enabled ? "Ativo" : "Desativado");
+        if (mp.fileCount > 0) sub.append(" · ").append(mp.fileCount).append(" arquivo(s)");
+        if (!mp.pluginFiles.isEmpty()) sub.append(" · ").append(String.join(", ", mp.pluginFiles));
+        TextView subTv = makeText(sub.toString(), 11, mp.enabled ? COL_SUBTEXT : Color.rgb(112, 118, 130), false);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(subTv);
+        row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        Button up = makeOrderBtn("↑", index > 0);
+        up.setOnClickListener(v -> moveModPackage(index, index - 1));
+        Button down = makeOrderBtn("↓", index < modPackages.size() - 1);
+        down.setOnClickListener(v -> moveModPackage(index, index + 1));
+        Button del = makeOrderBtn("×", true);
+        del.setTextColor(COL_ERR);
+        del.setOnClickListener(v -> confirmDeleteMod(mp));
+
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(dp(42), dp(44));
+        ulp.rightMargin = dp(4);
+        row.addView(up, ulp);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(42), dp(44));
+        dlp.rightMargin = dp(4);
+        row.addView(down, dlp);
+        row.addView(del, new LinearLayout.LayoutParams(dp(42), dp(44)));
+        return row;
+    }
+
+    private void moveModPackage(int from, int to) {
+        if (from < 0 || to < 0 || from >= modPackages.size() || to >= modPackages.size()) return;
+        ModManager.ModPackage mp = modPackages.remove(from);
+        modPackages.add(to, mp);
+        persistModPackagesAndRescan();
+    }
+
+    private void confirmDeleteMod(final ModManager.ModPackage mp) {
+        new AlertDialog.Builder(this)
+                .setTitle("Remover mod")
+                .setMessage("Excluir '" + mp.displayName + "' de port/mods/? Os arquivos originais do jogo não serão afetados.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Remover", (d, w) -> {
+                    final String folder = prefs.getString("folder", null);
+                    if (folder == null) return;
+                    final File gameDir = new File(folder);
+                    startAsyncModImport(() -> {
+                        runOnUiThread(() -> {
+                            modsAlertText.setText("Removendo " + mp.displayName + "...");
+                            modsAlertText.setTextColor(COL_WARN);
+                            modsAlertText.setVisibility(View.VISIBLE);
+                        });
+                        ModManager.deleteModPackage(gameDir, mp.id);
+                        List<ModManager.ModPackage> pkgs = ModManager.scanModPackages(gameDir);
+                        try { ModManager.saveModPackages(gameDir, pkgs); } catch (Exception ignored) {}
+                        List<ModManager.Plugin> scanned = ModManager.scanPlugins(gameDir, pkgs);
+                        try { ModManager.saveLoadOrder(gameDir, scanned); } catch (Exception ignored) {}
+                        runOnUiThread(() -> {
+                            modPackages = pkgs;
+                            plugins = scanned;
+                            setImportingState(false, "Removido: " + mp.displayName, COL_SUBTEXT);
+                            renderModsList();
+                        });
+                    });
+                }).show();
+    }
+
+    private void persistModPackagesAndRescan() {
+        String folder = prefs.getString("folder", null);
+        if (folder == null) return;
+        File gameDir = new File(folder);
+        try {
+            ModManager.saveModPackages(gameDir, modPackages);
+            plugins = ModManager.scanPlugins(gameDir, modPackages);
+            ModManager.saveLoadOrder(gameDir, plugins);
+        } catch (Exception ignored) {
+        }
+        renderModsList();
     }
 
     private View buildModRow(final int index, final ModManager.Plugin p) {
@@ -1278,6 +1433,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
 
         StringBuilder sub = new StringBuilder();
         if (p.isLocked) sub.append("Base obrigatória");
+        else if (!p.sourceMod.isEmpty()) sub.append("Mod: ").append(p.sourceMod);
         else if (p.isHighResPack) sub.append("Pacote de texturas HD oficial");
         else if (p.isOfficial) sub.append("Expansão / Update oficial");
         else if (!p.author.isEmpty()) sub.append("Por ").append(p.author);
@@ -1376,6 +1532,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         try {
             seedSkyrimIniIfMissing(gameDir, new File(iniDir, "Skyrim.ini"));
             writePrefs(gameDir, new File(iniDir, "SkyrimPrefs.ini"));
+            ModManager.saveModPackages(gameDir, modPackages);
             ModManager.saveLoadOrder(gameDir, plugins);
 
             int[] av = ASPECT_V[sel("aspect")];
