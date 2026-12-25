@@ -20,8 +20,8 @@ android {
     compileSdkVersion 34
     ndkVersion project.hasProperty('ndkVersion') ? project.property('ndkVersion') : null
     defaultConfig {
-        applicationId dual ? "com.tj.skyrim.dual" : "com.tj.skyrim"
-        resValue "string", "app_name", dual ? "Skyrim Dual" : "Skyrim"
+        applicationId dual ? "com.tiagosms.skyrim.dual" : "com.tiagosms.skyrim"
+        resValue "string", "app_name", dual ? "Skyrim Fork Dual" : "Skyrim Fork"
         buildConfigField "boolean", "DUAL", dual ? "true" : "false"
         buildConfigField "long", "EXPECTED_EXE_TIMESTAMP", "${expectedExeTs}L"
         buildConfigField "long", "EXPECTED_EXE_ENTRY", "${expectedExeEntry}L"
