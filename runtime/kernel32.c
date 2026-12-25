@@ -870,12 +870,18 @@ static int resolve_ci(char *path) { return resolve_ci_from(path, 0); }
  * returns pointer to the Data-relative path (empty string for Data itself), else NULL. */
 static const char *data_rel_of(const char *root, const char *rel) {
     if (root && root != g_game_dir) return NULL;
-    while (*rel == '\\' || *rel == '/') rel++;
+    while (*rel == '\\' || *rel == '/' || (rel[0] == '.' && (rel[1] == '\\' || rel[1] == '/'))) {
+        if (rel[0] == '.') rel += 2;
+        else rel++;
+    }
     if (strncasecmp(rel, "data", 4)) return NULL;
     if (rel[4] == 0) return rel + 4;
     if (rel[4] != '\\' && rel[4] != '/') return NULL;
     const char *sub = rel + 5;
-    while (*sub == '\\' || *sub == '/') sub++;
+    while (*sub == '\\' || *sub == '/' || (sub[0] == '.' && (sub[1] == '\\' || sub[1] == '/'))) {
+        if (sub[0] == '.') sub += 2;
+        else sub++;
+    }
     if (!strncasecmp(sub, "data\\", 5) || !strncasecmp(sub, "data/", 5)) return NULL;
     return sub;
 }
@@ -913,6 +919,9 @@ int rt_host_path(const char *win, char *out, size_t outsz) {
                 char cand[1024];
                 snprintf(cand, sizeof cand, "%s/%s", g_mod_dirs[i], sub);
                 if (resolve_ci_from(cand, g_mod_dir_len[i])) {
+                    static uint32_t s_vfs_hits;
+                    if (++s_vfs_hits <= 12 || strcasestr(sub, "translate_") || strcasestr(sub, ".strings"))
+                        LOG("vfs override: %s -> %s", sub, cand);
                     snprintf(out, outsz, "%s", cand);
                     return 1;
                 }

@@ -883,7 +883,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private void finishModImport(final File gameDir, final ModManager.ImportResult r) {
         List<ModManager.ModPackage> pkgs = ModManager.scanModPackages(gameDir);
         for (ModManager.ModPackage mp : pkgs) {
-            if (mp.id.equals(r.modId)) mp.enabled = true;
+            if (r.enabledModIds.contains(mp.id)) mp.enabled = true;
+            else if (r.disabledModIds.contains(mp.id)) mp.enabled = false;
         }
         try { ModManager.saveModPackages(gameDir, pkgs); } catch (Exception ignored) {}
 
@@ -1309,7 +1310,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         titleLine.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         for (String tag : mp.tags) {
-            int col = tag.equals("Plugin") ? COL_GOLD_HI : tag.equals("Tradução") || tag.equals("Áudio/Vozes") ? COL_OK : COL_SUBTEXT;
+            int col = tag.equals("Subpasta!") ? COL_WARN
+                    : tag.equals("Plugin") ? COL_GOLD_HI
+                    : tag.equals("Tradução") || tag.equals("Áudio/Vozes") ? COL_OK : COL_SUBTEXT;
             addPill(titleLine, tag, col, COL_SURFACE_HI);
         }
         info.addView(titleLine);

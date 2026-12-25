@@ -57,11 +57,17 @@ public final class ModManager {
 
     public static final class ImportResult {
         public final String summary;
-        public final String modId;
+        public final List<String> enabledModIds;
+        public final List<String> disabledModIds;
         public final List<String> addedPlugins;
         public ImportResult(String summary, String modId, List<String> addedPlugins) {
+            this(summary, Collections.singletonList(modId), Collections.emptyList(), addedPlugins);
+        }
+        public ImportResult(String summary, List<String> enabledModIds, List<String> disabledModIds,
+                            List<String> addedPlugins) {
             this.summary = summary;
-            this.modId = modId;
+            this.enabledModIds = enabledModIds;
+            this.disabledModIds = disabledModIds;
             this.addedPlugins = addedPlugins;
         }
     }
@@ -288,6 +294,7 @@ public final class ModManager {
                 }
             }
         }
+        if (tagSet.isEmpty()) tagSet.add("Subpasta!");
         mp.tags.clear();
         mp.tags.addAll(tagSet);
         Collections.sort(mp.tags);
@@ -549,17 +556,14 @@ public final class ModManager {
         if (firstName == null || firstName.isEmpty()) firstName = "mod_" + System.currentTimeMillis();
         String firstLo = firstName.toLowerCase(Locale.US);
 
-        // Single .zip -> its own named mod package
+        // Single .zip -> its own named mod package (or split FOMOD variants)
         if (uris.size() == 1 && !firstLo.endsWith(".esp") && !firstLo.endsWith(".esm") && !firstLo.endsWith(".bsa")) {
             if (firstLo.endsWith(".7z") || firstLo.endsWith(".rar")) {
                 throw new IllegalArgumentException(firstName + ": formato .7z/.rar não suportado nativamente. "
                         + "Extraia com ZArchiver e use 'Importar Pasta'.");
             }
             String modId = sanitizeModId(firstName);
-            File modDir = new File(root, modId);
-            modDir.mkdirs();
-            ImportResult r = extractModZip(cr, uris.get(0), modDir, cacheDir, firstName, modId, cb);
-            return r;
+            return extractModZip(cr, uris.get(0), root, cacheDir, firstName, modId, cb);
         }
 
         // One or more loose files (.esp + .bsa, etc.) -> grouped into a mod package named after first plugin
@@ -576,6 +580,9 @@ public final class ModManager {
         modDir.mkdirs();
 
         List<String> addedPlugins = new ArrayList<>();
+        List<String> enabledIds = new ArrayList<>();
+        List<String> disabledIds = new ArrayList<>();
+        enabledIds.add(modId);
         int count = 0;
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
@@ -586,8 +593,10 @@ public final class ModManager {
                 throw new IllegalArgumentException(name + ": extraia com ZArchiver e use 'Importar Pasta'.");
             }
             if (lo.endsWith(".zip")) {
-                ImportResult r = extractModZip(cr, uri, modDir, cacheDir, name, modId, cb);
+                ImportResult r = extractModZip(cr, uri, root, cacheDir, name, sanitizeModId(name), cb);
                 addedPlugins.addAll(r.addedPlugins);
+                enabledIds.addAll(r.enabledModIds);
+                disabledIds.addAll(r.disabledModIds);
                 count++;
                 continue;
             }
@@ -602,7 +611,8 @@ public final class ModManager {
             if (lo.endsWith(".esp") || lo.endsWith(".esm")) addedPlugins.add(dst.getName());
         }
         writeModMeta(modDir, modId.replace('_', ' '), count);
-        return new ImportResult(modId.replace('_', ' ') + ": " + count + " arquivo(s)", modId, addedPlugins);
+        return new ImportResult(modId.replace('_', ' ') + ": " + count + " arquivo(s)",
+                enabledIds, disabledIds, addedPlugins);
     }
 
     /* Imports an already-extracted mod folder into port/mods/<modId>/ */
@@ -667,7 +677,7 @@ public final class ModManager {
         }
     }
 
-    private static ImportResult extractModZip(ContentResolver cr, Uri uri, File modDir,
+    private static ImportResult extractModZip(ContentResolver cr, Uri uri, File modsRootDir,
                                               File cacheDir, String zipName, String modId,
                                               ProgressCallback cb) throws Exception {
         File tmpZip = new File(cacheDir, "mod_import_" + System.currentTimeMillis() + ".zip");
@@ -709,8 +719,13 @@ public final class ModManager {
                 }
             }
 
+            String display = zipName.toLowerCase(Locale.US).endsWith(".zip")
+                    ? zipName.substring(0, zipName.length() - 4) : zipName;
             List<String> addedPlugins = new ArrayList<>();
-            int extracted = 0;
+            List<String> enabledIds = new ArrayList<>();
+            List<String> disabledIds = new ArrayList<>();
+            int totalExtracted = 0;
+
             try (ZipFile zf = new ZipFile(tmpZip)) {
                 List<ZipEntry> fileEntries = new ArrayList<>();
                 List<String> names = new ArrayList<>();
@@ -719,58 +734,141 @@ public final class ModManager {
                     ZipEntry e = en.nextElement();
                     if (!e.isDirectory()) {
                         fileEntries.add(e);
-                        names.add(e.getName().replace('\\', '/'));
+                        String nm = e.getName().replace('\\', '/');
+                        while (nm.startsWith("/")) nm = nm.substring(1);
+                        names.add(nm);
                     }
                 }
                 if (fileEntries.isEmpty()) throw new IllegalArgumentException("Arquivo ZIP vazio: " + zipName);
 
-                String stripPrefix = detectDataPrefix(names);
-                String canonMod = modDir.getCanonicalPath() + File.separator;
+                LinkedHashMap<String, String> variants = detectVariantPrefixes(names);
                 byte[] buf = new byte[262144];
-                long lastReport = 0;
 
-                for (int i = 0; i < fileEntries.size(); i++) {
-                    ZipEntry e = fileEntries.get(i);
-                    String rel = e.getName().replace('\\', '/');
-                    while (rel.startsWith("/")) rel = rel.substring(1);
-                    if (!stripPrefix.isEmpty()) {
-                        if (!rel.regionMatches(true, 0, stripPrefix, 0, stripPrefix.length())) continue;
-                        rel = rel.substring(stripPrefix.length());
+                if (variants.size() >= 2) {
+                    // Multi-option / FOMOD archive: install each valid variant as a toggleable package
+                    int vIdx = 0;
+                    for (Map.Entry<String, String> ve : variants.entrySet()) {
+                        String vLabel = ve.getKey();
+                        String vPrefix = ve.getValue();
+                        String vId = sanitizeModId(modId + "_" + vLabel);
+                        File vDir = new File(modsRootDir, vId);
+                        vDir.mkdirs();
+                        int count = extractPrefixEntries(zf, fileEntries, names, vPrefix, vDir,
+                                vLabel, buf, addedPlugins, cb);
+                        writeModMeta(vDir, display + " (" + vLabel + ")", count);
+                        totalExtracted += count;
+                        String vlo = vLabel.toLowerCase(Locale.US);
+                        boolean autoEnable = (vIdx == 0) || vlo.startsWith("00") || vlo.contains("core") || vlo.contains("main");
+                        if (autoEnable) enabledIds.add(vId);
+                        else disabledIds.add(vId);
+                        vIdx++;
                     }
-                    if (rel.isEmpty() || rel.contains("..")) continue;
-                    String rlo = rel.toLowerCase(Locale.US);
-                    if (rlo.startsWith("__macosx/") || rlo.startsWith("fomod/")) continue;
-
-                    File dst = new File(modDir, rel);
-                    if (!dst.getCanonicalPath().startsWith(canonMod)) continue;
-                    File parent = dst.getParentFile();
-                    if (parent != null) parent.mkdirs();
-                    try (InputStream zin = new BufferedInputStream(zf.getInputStream(e), 65536);
-                         FileOutputStream out = new FileOutputStream(dst)) {
-                        int n;
-                        while ((n = zin.read(buf)) > 0) out.write(buf, 0, n);
-                    }
-                    extracted++;
-                    if (!rlo.contains("/") && (rlo.endsWith(".esp") || rlo.endsWith(".esm"))) {
-                        addedPlugins.add(dst.getName());
-                    }
-                    long now = System.currentTimeMillis();
-                    if (now - lastReport > 250 || i == fileEntries.size() - 1) {
-                        lastReport = now;
-                        report(cb, String.format(Locale.US, "Extraindo (%d/%d): %s",
-                                i + 1, fileEntries.size(), dst.getName()));
-                    }
+                    String sum = String.format(Locale.US, "%s: %d opções instaladas (%s) — ative a desejada na lista",
+                            display, variants.size(), String.join(", ", variants.keySet()));
+                    return new ImportResult(sum, enabledIds, disabledIds, addedPlugins);
                 }
+
+                String stripPrefix = variants.size() == 1
+                        ? variants.values().iterator().next()
+                        : detectDataPrefix(names);
+                File modDir = new File(modsRootDir, modId);
+                modDir.mkdirs();
+                totalExtracted = extractPrefixEntries(zf, fileEntries, names, stripPrefix, modDir,
+                        display, buf, addedPlugins, cb);
+                writeModMeta(modDir, display, totalExtracted);
+                enabledIds.add(modId);
             }
-            String display = zipName.toLowerCase(Locale.US).endsWith(".zip")
-                    ? zipName.substring(0, zipName.length() - 4) : zipName;
-            writeModMeta(modDir, display, extracted);
-            String sum = String.format(Locale.US, "%s: %d arquivo(s) instalado(s)", display, extracted);
-            return new ImportResult(sum, modId, addedPlugins);
+            String sum = String.format(Locale.US, "%s: %d arquivo(s) instalado(s)", display, totalExtracted);
+            return new ImportResult(sum, enabledIds, disabledIds, addedPlugins);
         } finally {
             //noinspection ResultOfMethodCallIgnored
             tmpZip.delete();
         }
+    }
+
+    private static int extractPrefixEntries(ZipFile zf, List<ZipEntry> fileEntries, List<String> names,
+                                            String stripPrefix, File modDir, String label,
+                                            byte[] buf, List<String> addedPlugins,
+                                            ProgressCallback cb) throws Exception {
+        String canonMod = modDir.getCanonicalPath() + File.separator;
+        int extracted = 0;
+        long lastReport = 0;
+        for (int i = 0; i < fileEntries.size(); i++) {
+            String rel = names.get(i);
+            if (!stripPrefix.isEmpty()) {
+                if (!rel.regionMatches(true, 0, stripPrefix, 0, stripPrefix.length())) continue;
+                rel = rel.substring(stripPrefix.length());
+            }
+            if (rel.isEmpty() || rel.contains("..")) continue;
+            String rlo = rel.toLowerCase(Locale.US);
+            if (rlo.startsWith("__macosx/") || rlo.startsWith("fomod/")) continue;
+
+            File dst = new File(modDir, rel);
+            if (!dst.getCanonicalPath().startsWith(canonMod)) continue;
+            File parent = dst.getParentFile();
+            if (parent != null) parent.mkdirs();
+            try (InputStream zin = new BufferedInputStream(zf.getInputStream(fileEntries.get(i)), 65536);
+                 FileOutputStream out = new FileOutputStream(dst)) {
+                int n;
+                while ((n = zin.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            extracted++;
+            if (!rlo.contains("/") && (rlo.endsWith(".esp") || rlo.endsWith(".esm"))) {
+                addedPlugins.add(dst.getName());
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastReport > 250 || i == fileEntries.size() - 1) {
+                lastReport = now;
+                report(cb, String.format(Locale.US, "Extraindo %s (%d): %s", label, extracted, dst.getName()));
+            }
+        }
+        return extracted;
+    }
+
+    private static boolean isSkyrimAssetRel(String rel) {
+        String lo = rel.toLowerCase(Locale.US);
+        if (!lo.contains("/")) {
+            return lo.endsWith(".esp") || lo.endsWith(".esm") || lo.endsWith(".bsa");
+        }
+        return lo.startsWith("meshes/") || lo.startsWith("textures/") || lo.startsWith("sound/")
+                || lo.startsWith("music/") || lo.startsWith("scripts/") || lo.startsWith("interface/")
+                || lo.startsWith("strings/") || lo.startsWith("seq/") || lo.startsWith("skse/")
+                || lo.startsWith("lodsettings/") || lo.startsWith("grass/") || lo.startsWith("shadersfx/")
+                || lo.startsWith("video/");
+    }
+
+    /* Detects FOMOD / multi-option top-level subfolders (e.g. DRACONATO/, DRAGONBORN/, 00 Core/)
+     * or a single wrapper folder containing Data/ or Skyrim assets alongside loose READMEs/fomod/. */
+    private static LinkedHashMap<String, String> detectVariantPrefixes(List<String> entries) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        for (String e : entries) {
+            String lo = e.toLowerCase(Locale.US);
+            if (lo.startsWith("__macosx/") || lo.startsWith("fomod/")) continue;
+            if (lo.startsWith("data/") || isSkyrimAssetRel(e)) return out; // already rooted at top
+        }
+        LinkedHashMap<String, List<String>> byTop = new LinkedHashMap<>();
+        for (String e : entries) {
+            String lo = e.toLowerCase(Locale.US);
+            if (lo.startsWith("__macosx/") || lo.startsWith("fomod/")) continue;
+            int slash = e.indexOf('/');
+            if (slash <= 0) continue; // ignore loose README.txt / screenshots at zip root
+            String top = e.substring(0, slash);
+            List<String> sub = byTop.get(top);
+            if (sub == null) byTop.put(top, sub = new ArrayList<>());
+            sub.add(e.substring(slash + 1));
+        }
+        for (Map.Entry<String, List<String>> entry : byTop.entrySet()) {
+            String top = entry.getKey();
+            boolean hasData = false, hasDirect = false;
+            for (String s : entry.getValue()) {
+                String slo = s.toLowerCase(Locale.US);
+                if (slo.startsWith("data/")) { hasData = true; break; }
+                if (isSkyrimAssetRel(s)) hasDirect = true;
+            }
+            if (hasData) out.put(top, top + "/Data/");
+            else if (hasDirect) out.put(top, top + "/");
+        }
+        return out;
     }
 
     private static String detectDataPrefix(List<String> entries) {
@@ -782,15 +880,12 @@ public final class ModManager {
         }
         String common = null;
         for (String e : entries) {
+            String lo = e.toLowerCase(Locale.US);
+            if (lo.startsWith("__macosx/") || lo.startsWith("fomod/")) continue;
             int slash = e.indexOf('/');
             if (slash <= 0) return "";
             String top = e.substring(0, slash + 1);
-            if (top.equalsIgnoreCase("meshes/") || top.equalsIgnoreCase("textures/")
-                    || top.equalsIgnoreCase("sound/") || top.equalsIgnoreCase("scripts/")
-                    || top.equalsIgnoreCase("interface/") || top.equalsIgnoreCase("strings/")
-                    || top.equalsIgnoreCase("seq/") || top.equalsIgnoreCase("skse/")) {
-                return "";
-            }
+            if (isSkyrimAssetRel(e)) return "";
             if (common == null) common = top;
             else if (!common.equalsIgnoreCase(top)) return "";
         }
