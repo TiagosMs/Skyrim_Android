@@ -62,7 +62,7 @@ import java.util.Map;
  * PE32 DRM-free copy support, TES4 mod manager & .zip importer, FPS HUD
  * settings, and live controller diagnostics. */
 public class LauncherActivity extends Activity implements InputManager.InputDeviceListener {
-    private static final int REQ_FOLDER = 1, REQ_PERM = 2, REQ_MOD = 3;
+    private static final int REQ_FOLDER = 1, REQ_PERM = 2, REQ_MOD = 3, REQ_MOD_FOLDER = 4;
 
     // Nordic Obsidian & Parchment Gold palette (all text >= 4.5:1 contrast)
     private static final int COL_BG = Color.rgb(17, 19, 23);          // #111317
@@ -108,7 +108,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private SharedPreferences prefs;
     private InputManager inputManager;
     private int currentTab = TAB_PLAY;
-    private boolean pendingPick, pendingPlay, pendingModImport;
+    private boolean pendingPick, pendingPlay, pendingModImport, pendingModFolderImport;
+    private boolean importingMod;
     private boolean askedAllFiles;
     private boolean folderReady;
     private String detectedExeNote = "";
@@ -124,7 +125,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private TextView folderText, folderStatus, summaryText, diagText;
     private TextView modsSummaryText, modsAlertText;
     private LinearLayout modsListContainer;
-    private Button disableHighResBtn;
+    private Button importModBtn, importModFolderBtn, disableHighResBtn;
     private TextView padStatusText, padLiveText;
     private List<ModManager.Plugin> plugins = new ArrayList<>();
 
@@ -675,15 +676,27 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(0, dp(8), 0, 0);
 
-        Button importBtn = makeActionButton("Importar Mod (.zip/.esp)", true);
-        importBtn.setOnClickListener(v -> {
+        importModBtn = makeActionButton("Importar .zip/.esp", true);
+        importModBtn.setOnClickListener(v -> {
+            if (importingMod) return;
             if (!hasStorage()) { pendingModImport = true; requestStorage(); return; }
             openModPicker();
         });
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp1.rightMargin = dp(8);
-        actions.addView(importBtn, lp1);
+        actions.addView(importModBtn, lp1);
+
+        importModFolderBtn = makeActionButton("Importar Pasta", false);
+        importModFolderBtn.setOnClickListener(v -> {
+            if (importingMod) return;
+            if (!hasStorage()) { pendingModFolderImport = true; requestStorage(); return; }
+            openModFolderPicker();
+        });
+        LinearLayout.LayoutParams lpf = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpf.rightMargin = dp(8);
+        actions.addView(importModFolderBtn, lpf);
 
         Button sortBtn = makeActionButton("Ordenar ESMs", false);
         sortBtn.setOnClickListener(v -> {
@@ -787,7 +800,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         if (ok && pendingPick) openPicker();
         if (ok && pendingPlay) play();
         if (ok && pendingModImport) openModPicker();
-        pendingPick = pendingPlay = pendingModImport = false;
+        if (ok && pendingModFolderImport) openModFolderPicker();
+        pendingPick = pendingPlay = pendingModImport = pendingModFolderImport = false;
         refreshAll();
     }
 
@@ -823,15 +837,70 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         i.setType("*/*");
         startActivityForResult(i, REQ_MOD);
+    }
+
+    private void openModFolderPicker() {
+        String folder = prefs.getString("folder", null);
+        if (folder == null || !new File(folder).isDirectory()) {
+            modsAlertText.setText("Escolha primeiro a pasta do Skyrim na aba Jogar.");
+            modsAlertText.setTextColor(COL_ERR);
+            modsAlertText.setVisibility(View.VISIBLE);
+            return;
+        }
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_MOD_FOLDER);
+    }
+
+    private void setImportingState(boolean active, String msg, int color) {
+        importingMod = active;
+        if (importModBtn != null) importModBtn.setEnabled(!active);
+        if (importModFolderBtn != null) importModFolderBtn.setEnabled(!active);
+        if (playButton != null) playButton.setEnabled(!active && folderReady);
+        if (msg != null) {
+            modsAlertText.setText(msg);
+            modsAlertText.setTextColor(color);
+            modsAlertText.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void startAsyncModImport(final Runnable task) {
+        setImportingState(true, "Iniciando importação do mod...", COL_GOLD_HI);
+        new Thread(() -> {
+            try {
+                task.run();
+            } catch (final Throwable t) {
+                runOnUiThread(() -> setImportingState(false,
+                        "Falha ao importar mod: " + (t.getMessage() != null ? t.getMessage() : t.toString()), COL_ERR));
+            }
+        }, "mod-import").start();
+    }
+
+    private void finishModImport(final File gameDir, final ModManager.ImportResult r) {
+        List<ModManager.Plugin> scanned = ModManager.scanPlugins(gameDir);
+        if (!r.addedPlugins.isEmpty()) {
+            for (ModManager.Plugin p : scanned) {
+                for (String added : r.addedPlugins) {
+                    if (p.fileName.equalsIgnoreCase(added)) p.enabled = true;
+                }
+            }
+        }
+        try { ModManager.saveLoadOrder(gameDir, scanned); } catch (Exception ignored) {}
+        final List<ModManager.Plugin> finalList = scanned;
+        runOnUiThread(() -> {
+            plugins = finalList;
+            setImportingState(false, "Importado: " + r.summary, COL_OK);
+            renderModsList();
+        });
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null) return;
         if (req == REQ_FOLDER) {
+            if (data.getData() == null) return;
             String path = treeToPath(data.getData());
             if (path == null) {
                 folderStatus.setText("Local inválido: selecione uma pasta no armazenamento interno ou cartão SD.");
@@ -845,21 +914,58 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                 requestAllFiles();
             }
         } else if (req == REQ_MOD) {
-            String folder = prefs.getString("folder", null);
+            final String folder = prefs.getString("folder", null);
             if (folder == null) return;
-            try {
-                String msg = ModManager.importModUri(getContentResolver(), data.getData(), new File(folder));
-                plugins = ModManager.scanPlugins(new File(folder));
-                persistMods();
-                renderModsList();
-                modsAlertText.setText("Importado: " + msg);
-                modsAlertText.setTextColor(COL_OK);
-                modsAlertText.setVisibility(View.VISIBLE);
-            } catch (Exception ex) {
-                modsAlertText.setText("Falha ao importar mod: " + ex.getMessage());
+            final List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    Uri u = data.getClipData().getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (uris.isEmpty()) return;
+            final File gameDir = new File(folder);
+            startAsyncModImport(() -> {
+                try {
+                    ModManager.ImportResult r = ModManager.importModUris(getContentResolver(), uris, gameDir, getCacheDir(),
+                            msg -> runOnUiThread(() -> {
+                                modsAlertText.setText(msg);
+                                modsAlertText.setTextColor(COL_GOLD_HI);
+                                modsAlertText.setVisibility(View.VISIBLE);
+                            }));
+                    finishModImport(gameDir, r);
+                } catch (final Exception ex) {
+                    runOnUiThread(() -> setImportingState(false, "Falha ao importar mod: " + ex.getMessage(), COL_ERR));
+                }
+            });
+        } else if (req == REQ_MOD_FOLDER) {
+            if (data.getData() == null) return;
+            final String folder = prefs.getString("folder", null);
+            if (folder == null) return;
+            final String srcPath = treeToPath(data.getData());
+            if (srcPath == null) {
+                modsAlertText.setText("Selecione uma pasta no armazenamento interno ou cartão SD.");
                 modsAlertText.setTextColor(COL_ERR);
                 modsAlertText.setVisibility(View.VISIBLE);
+                return;
             }
+            final File gameDir = new File(folder);
+            final File srcDir = new File(srcPath);
+            startAsyncModImport(() -> {
+                try {
+                    ModManager.ImportResult r = ModManager.importModFolder(srcDir, gameDir,
+                            msg -> runOnUiThread(() -> {
+                                modsAlertText.setText(msg);
+                                modsAlertText.setTextColor(COL_GOLD_HI);
+                                modsAlertText.setVisibility(View.VISIBLE);
+                            }));
+                    finishModImport(gameDir, r);
+                } catch (final Exception ex) {
+                    runOnUiThread(() -> setImportingState(false, "Falha ao importar pasta: " + ex.getMessage(), COL_ERR));
+                }
+            });
         }
     }
 
@@ -1017,14 +1123,16 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         folderReady = bad.isEmpty();
         folderStatus.setText(folderReady ? "Pronto — " + detectedExeNote : "Pendências: " + String.join(" · ", bad));
         folderStatus.setTextColor(folderReady ? COL_OK : COL_ERR);
-        playButton.setEnabled(folderReady);
+        playButton.setEnabled(folderReady && !importingMod);
 
-        if (path != null && new File(path).isDirectory()) {
-            plugins = ModManager.scanPlugins(new File(path));
-        } else {
-            plugins = new ArrayList<>();
+        if (!importingMod) {
+            if (path != null && new File(path).isDirectory()) {
+                plugins = ModManager.scanPlugins(new File(path));
+            } else {
+                plugins = new ArrayList<>();
+            }
+            renderModsList();
         }
-        renderModsList();
         refreshControllers();
         refreshSummary();
     }
@@ -1113,12 +1221,14 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         if (missingCount > 0) alerts.add(missingCount + " plugin(s) com dependência (master) ausente ou fora de ordem");
         if (seCount > 0) alerts.add(seCount + " plugin(s) Form 44 (Special Edition) — podem causar crash em Skyrim 2011");
         if (anyHighResActive) alerts.add("HighResTexturePack ativo (~4,7 GB) — desative se ocorrer fechamento por RAM");
-        if (!alerts.isEmpty()) {
-            modsAlertText.setText(String.join(" · ", alerts));
-            modsAlertText.setTextColor(missingCount > 0 ? COL_ERR : COL_WARN);
-            modsAlertText.setVisibility(View.VISIBLE);
-        } else if (modsAlertText.getText().length() == 0 || !modsAlertText.getText().toString().startsWith("Importado:")) {
-            modsAlertText.setVisibility(View.GONE);
+        if (!importingMod) {
+            if (!alerts.isEmpty()) {
+                modsAlertText.setText(String.join(" · ", alerts));
+                modsAlertText.setTextColor(missingCount > 0 ? COL_ERR : COL_WARN);
+                modsAlertText.setVisibility(View.VISIBLE);
+            } else if (modsAlertText.getText().length() == 0 || !modsAlertText.getText().toString().startsWith("Importado:")) {
+                modsAlertText.setVisibility(View.GONE);
+            }
         }
 
         for (int i = 0; i < plugins.size(); i++) {

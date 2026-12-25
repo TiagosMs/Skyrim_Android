@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -16,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -24,14 +26,28 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipFile;
 
 /* Skyrim (2011) plugin (.esm / .esp) discovery, TES4 header parsing, load-order
- * management (Plugins.txt + loadorder.txt) and .zip / loose-file mod import. */
+ * management (Plugins.txt + loadorder.txt) and fast background .zip / loose-file /
+ * folder mod importing. */
 public final class ModManager {
     private static final List<String> CANONICAL_ORDER = Arrays.asList(
             "skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"
     );
+
+    public interface ProgressCallback {
+        void onProgress(String message);
+    }
+
+    public static final class ImportResult {
+        public final String summary;
+        public final List<String> addedPlugins;
+        public ImportResult(String summary, List<String> addedPlugins) {
+            this.summary = summary;
+            this.addedPlugins = addedPlugins;
+        }
+    }
 
     public static final class Plugin {
         public final String fileName;
@@ -177,7 +193,6 @@ public final class ModManager {
             p.hasBsa = bsaBases.contains(base);
         }
 
-        // Read existing active list & load order (prefer AppData/Local, fall back to Documents)
         File activeFile = findCi(new File(gameDir, "port/save/AppData/Local/Skyrim"), "Plugins.txt");
         if (activeFile == null) activeFile = findCi(new File(gameDir, "port/save/Documents/Skyrim"), "Plugins.txt");
         File orderFile = findCi(new File(gameDir, "port/save/AppData/Local/Skyrim"), "loadorder.txt");
@@ -190,7 +205,6 @@ public final class ModManager {
 
         boolean hadPluginsFile = activeFile != null && activeFile.isFile() && !savedActive.isEmpty();
 
-        // Build ordered list: saved order -> saved active -> remaining canonical -> alphabetical
         Set<String> placed = new HashSet<>();
         for (String s : savedOrder) {
             String lo = s.toLowerCase(Locale.US);
@@ -209,7 +223,6 @@ public final class ModManager {
         Collections.sort(remaining, (a, b) -> compareCanonical(a, b));
         result.addAll(remaining);
 
-        // Apply enabled flags: Skyrim.esm always on; on first run enable Update/DLCs (skip HighRes for mobile RAM)
         for (Plugin p : result) {
             String lo = p.fileName.toLowerCase(Locale.US);
             if (p.isLocked) {
@@ -220,7 +233,6 @@ public final class ModManager {
                 p.enabled = CANONICAL_ORDER.contains(lo);
             }
         }
-        // Ensure Skyrim.esm is always index 0
         for (int i = 1; i < result.size(); i++) {
             if (result.get(i).isLocked) {
                 Plugin sky = result.remove(i);
@@ -277,8 +289,6 @@ public final class ModManager {
         }
     }
 
-    /* Writes Plugins.txt (enabled only) and loadorder.txt (all) to both
-     * AppData/Local/Skyrim (CSIDL_LOCAL_APPDATA) and Documents/Skyrim. */
     public static void saveLoadOrder(File gameDir, List<Plugin> list) throws Exception {
         if (gameDir == null) return;
         validateMasters(list);
@@ -304,86 +314,224 @@ public final class ModManager {
         }
     }
 
-    /* Imports a .zip mod archive or loose .esp/.esm/.bsa into <game>/Data/.
-     * Automatically strips a top-level Data/ or wrapper folder when present inside zips. */
-    public static String importModUri(ContentResolver cr, Uri uri, File gameDir) throws Exception {
+    private static void report(ProgressCallback cb, String msg) {
+        if (cb != null) cb.onProgress(msg);
+    }
+
+    /* Imports one or more URIs (.zip, .esp, .esm, .bsa) into <game>/Data/ using a
+     * background-safe single-pass ZipFile extraction (zero double decompression). */
+    public static ImportResult importModUris(ContentResolver cr, List<Uri> uris, File gameDir,
+                                             File cacheDir, ProgressCallback cb) throws Exception {
         File dataDir = findCi(gameDir, "Data");
         if (dataDir == null) {
             dataDir = new File(gameDir, "Data");
             dataDir.mkdirs();
         }
-        String name = queryDisplayName(cr, uri);
-        if (name == null || name.isEmpty()) name = "mod.zip";
-        String lo = name.toLowerCase(Locale.US);
-
-        if (lo.endsWith(".esp") || lo.endsWith(".esm") || lo.endsWith(".bsa")) {
-            File dst = new File(dataDir, new File(name).getName());
-            try (InputStream in = cr.openInputStream(uri);
-                 FileOutputStream out = new FileOutputStream(dst)) {
-                copyStream(in, out);
+        List<String> addedPlugins = new ArrayList<>();
+        List<String> notes = new ArrayList<>();
+        for (int i = 0; i < uris.size(); i++) {
+            Uri uri = uris.get(i);
+            String name = queryDisplayName(cr, uri);
+            if (name == null || name.isEmpty()) name = "mod_" + (i + 1);
+            String lo = name.toLowerCase(Locale.US);
+            if (lo.endsWith(".7z") || lo.endsWith(".rar")) {
+                throw new IllegalArgumentException(name + ": formato .7z/.rar não suportado nativamente no Android. "
+                        + "Extraia com ZArchiver e use 'Importar Pasta' ou converta para .zip.");
             }
-            return "Copiado " + dst.getName() + " para Data/";
+            if (lo.endsWith(".esp") || lo.endsWith(".esm") || lo.endsWith(".bsa")) {
+                report(cb, "Copiando " + name + "...");
+                File dst = new File(dataDir, new File(name).getName());
+                try (InputStream in = cr.openInputStream(uri);
+                     FileOutputStream out = new FileOutputStream(dst)) {
+                    if (in == null) throw new IllegalStateException("Não foi possível abrir " + name);
+                    copyStream(in, out);
+                }
+                if (lo.endsWith(".esp") || lo.endsWith(".esm")) addedPlugins.add(dst.getName());
+                notes.add(dst.getName());
+            } else {
+                // Treat as ZIP (verify magic bytes before unpacking)
+                ImportResult r = extractModZip(cr, uri, dataDir, cacheDir, name, cb);
+                addedPlugins.addAll(r.addedPlugins);
+                notes.add(r.summary);
+            }
         }
-        if (lo.endsWith(".zip")) {
-            return extractModZip(cr, uri, dataDir, name);
-        }
-        throw new IllegalArgumentException("Formato não suportado: " + name + " (use .zip, .esp, .esm ou .bsa)");
+        return new ImportResult(String.join(" · ", notes), addedPlugins);
     }
 
-    private static String extractModZip(ContentResolver cr, Uri uri, File dataDir, String zipName) throws Exception {
-        // Pass 1: inspect entries to detect common Data/ or single wrapper folder prefix
-        List<String> entries = new ArrayList<>();
-        try (InputStream in = cr.openInputStream(uri); ZipInputStream zin = new ZipInputStream(in)) {
-            ZipEntry e;
-            while ((e = zin.getNextEntry()) != null) {
-                if (!e.isDirectory()) entries.add(e.getName().replace('\\', '/'));
-            }
+    /* Imports an already-extracted mod folder (e.g. extracted via ZArchiver) into Data/. */
+    public static ImportResult importModFolder(File srcDir, File gameDir, ProgressCallback cb) throws Exception {
+        if (srcDir == null || !srcDir.isDirectory()) {
+            throw new IllegalArgumentException("Pasta do mod não encontrada.");
         }
-        if (entries.isEmpty()) throw new IllegalArgumentException("Arquivo ZIP vazio: " + zipName);
+        File dataDir = findCi(gameDir, "Data");
+        if (dataDir == null) {
+            dataDir = new File(gameDir, "Data");
+            dataDir.mkdirs();
+        }
+        // If the chosen folder contains a nested Data/ subfolder, copy from inside it
+        File innerData = findCi(srcDir, "Data");
+        File root = (innerData != null && innerData.isDirectory()) ? innerData : srcDir;
 
-        String stripPrefix = detectDataPrefix(entries);
-        int count = 0;
-        int plugins = 0;
+        List<File> files = new ArrayList<>();
+        collectFiles(root, files);
+        if (files.isEmpty()) throw new IllegalArgumentException("Pasta vazia: " + srcDir.getName());
+
+        String basePath = root.getCanonicalPath();
+        if (!basePath.endsWith(File.separator)) basePath += File.separator;
         String canonData = dataDir.getCanonicalPath() + File.separator;
-        try (InputStream in = cr.openInputStream(uri); ZipInputStream zin = new ZipInputStream(in)) {
-            ZipEntry e;
-            while ((e = zin.getNextEntry()) != null) {
-                if (e.isDirectory()) continue;
-                String rel = e.getName().replace('\\', '/');
-                while (rel.startsWith("/")) rel = rel.substring(1);
-                if (!stripPrefix.isEmpty()) {
-                    if (!rel.regionMatches(true, 0, stripPrefix, 0, stripPrefix.length())) continue;
-                    rel = rel.substring(stripPrefix.length());
-                }
-                if (rel.isEmpty() || rel.contains("..")) continue;
-                String rlo = rel.toLowerCase(Locale.US);
-                if (rlo.startsWith("__macosx/") || rlo.endsWith(".txt") && !rlo.contains("/")) {
-                    // skip Mac metadata & stray root readme files
-                    if (rlo.startsWith("__macosx/")) continue;
-                }
-                File dst = new File(dataDir, rel);
-                if (!dst.getCanonicalPath().startsWith(canonData)) continue;
-                File parent = dst.getParentFile();
-                if (parent != null) parent.mkdirs();
-                try (FileOutputStream out = new FileOutputStream(dst)) {
-                    copyStream(zin, out);
-                }
-                count++;
-                if (!rel.contains("/") && (rlo.endsWith(".esp") || rlo.endsWith(".esm"))) plugins++;
+
+        int copied = 0;
+        List<String> addedPlugins = new ArrayList<>();
+        long lastReport = 0;
+        for (File f : files) {
+            String full = f.getCanonicalPath();
+            if (!full.startsWith(basePath)) continue;
+            String rel = full.substring(basePath.length());
+            String rlo = rel.replace('\\', '/').toLowerCase(Locale.US);
+            if (rlo.startsWith("fomod/") || rlo.startsWith("__macosx/")) continue;
+
+            File dst = new File(dataDir, rel);
+            if (!dst.getCanonicalPath().startsWith(canonData)) continue;
+            File parent = dst.getParentFile();
+            if (parent != null) parent.mkdirs();
+            try (FileInputStream in = new FileInputStream(f); FileOutputStream out = new FileOutputStream(dst)) {
+                copyStream(in, out);
+            }
+            copied++;
+            if (!rlo.contains("/") && (rlo.endsWith(".esp") || rlo.endsWith(".esm"))) {
+                addedPlugins.add(dst.getName());
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastReport > 250 || copied == files.size()) {
+                lastReport = now;
+                report(cb, String.format(Locale.US, "Copiando pasta (%d/%d): %s", copied, files.size(), dst.getName()));
             }
         }
-        return String.format(Locale.US, "%s: %d arquivo(s) extraído(s) (%d plugin)", zipName, count, plugins);
+        String sum = String.format(Locale.US, "%s: %d arquivo(s) copiado(s) (%d plugin)",
+                srcDir.getName(), copied, addedPlugins.size());
+        return new ImportResult(sum, addedPlugins);
+    }
+
+    private static void collectFiles(File dir, List<File> out) {
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (f.isDirectory()) collectFiles(f, out);
+            else if (f.isFile()) out.add(f);
+        }
+    }
+
+    private static ImportResult extractModZip(ContentResolver cr, Uri uri, File dataDir,
+                                              File cacheDir, String zipName, ProgressCallback cb) throws Exception {
+        File tmpZip = new File(cacheDir, "mod_import_" + System.currentTimeMillis() + ".zip");
+        try {
+            report(cb, "Lendo " + zipName + "...");
+            byte[] magic = new byte[6];
+            int magicGot = 0;
+            try (InputStream raw = cr.openInputStream(uri);
+                 FileOutputStream out = new FileOutputStream(tmpZip)) {
+                if (raw == null) throw new IllegalStateException("Não foi possível abrir " + zipName);
+                byte[] buf = new byte[262144];
+                long totalBytes = 0;
+                long lastReport = 0;
+                int n;
+                while ((n = raw.read(buf)) > 0) {
+                    if (magicGot < magic.length) {
+                        int cp = Math.min(magic.length - magicGot, n);
+                        System.arraycopy(buf, 0, magic, magicGot, cp);
+                        magicGot += cp;
+                        if (magicGot >= 4) {
+                            if (magic[0] == '7' && magic[1] == 'z' && (magic[2] & 0xFF) == 0xBC && (magic[3] & 0xFF) == 0xAF) {
+                                throw new IllegalArgumentException(zipName + " é um arquivo 7-Zip (.7z). Extraia com ZArchiver e use 'Importar Pasta'.");
+                            }
+                            if (magic[0] == 'R' && magic[1] == 'a' && magic[2] == 'r' && magic[3] == '!') {
+                                throw new IllegalArgumentException(zipName + " é um arquivo RAR (.rar). Extraia com ZArchiver e use 'Importar Pasta'.");
+                            }
+                            if (magic[0] != 'P' || magic[1] != 'K') {
+                                throw new IllegalArgumentException(zipName + " não é um arquivo ZIP válido (use .zip, .esp, .esm, .bsa ou 'Importar Pasta').");
+                            }
+                        }
+                    }
+                    out.write(buf, 0, n);
+                    totalBytes += n;
+                    long now = System.currentTimeMillis();
+                    if (now - lastReport > 300) {
+                        lastReport = now;
+                        report(cb, String.format(Locale.US, "Preparando %s (%.1f MB)...", zipName, totalBytes / (1024.0 * 1024.0)));
+                    }
+                }
+            }
+
+            List<String> addedPlugins = new ArrayList<>();
+            int extracted = 0;
+            try (ZipFile zf = new ZipFile(tmpZip)) {
+                // Instant Central Directory scan (no decompression!)
+                List<ZipEntry> fileEntries = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                Enumeration<? extends ZipEntry> en = zf.entries();
+                while (en.hasMoreElements()) {
+                    ZipEntry e = en.nextElement();
+                    if (!e.isDirectory()) {
+                        fileEntries.add(e);
+                        names.add(e.getName().replace('\\', '/'));
+                    }
+                }
+                if (fileEntries.isEmpty()) throw new IllegalArgumentException("Arquivo ZIP vazio: " + zipName);
+
+                String stripPrefix = detectDataPrefix(names);
+                String canonData = dataDir.getCanonicalPath() + File.separator;
+                byte[] buf = new byte[262144];
+                long lastReport = 0;
+
+                for (int i = 0; i < fileEntries.size(); i++) {
+                    ZipEntry e = fileEntries.get(i);
+                    String rel = e.getName().replace('\\', '/');
+                    while (rel.startsWith("/")) rel = rel.substring(1);
+                    if (!stripPrefix.isEmpty()) {
+                        if (!rel.regionMatches(true, 0, stripPrefix, 0, stripPrefix.length())) continue;
+                        rel = rel.substring(stripPrefix.length());
+                    }
+                    if (rel.isEmpty() || rel.contains("..")) continue;
+                    String rlo = rel.toLowerCase(Locale.US);
+                    if (rlo.startsWith("__macosx/") || rlo.startsWith("fomod/")) continue;
+
+                    File dst = new File(dataDir, rel);
+                    if (!dst.getCanonicalPath().startsWith(canonData)) continue;
+                    File parent = dst.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    try (InputStream zin = new BufferedInputStream(zf.getInputStream(e), 65536);
+                         FileOutputStream out = new FileOutputStream(dst)) {
+                        int n;
+                        while ((n = zin.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    extracted++;
+                    if (!rlo.contains("/") && (rlo.endsWith(".esp") || rlo.endsWith(".esm"))) {
+                        addedPlugins.add(dst.getName());
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastReport > 250 || i == fileEntries.size() - 1) {
+                        lastReport = now;
+                        report(cb, String.format(Locale.US, "Extraindo (%d/%d): %s",
+                                i + 1, fileEntries.size(), dst.getName()));
+                    }
+                }
+            }
+            String sum = String.format(Locale.US, "%s: %d arquivo(s) extraído(s) (%d plugin)",
+                    zipName, extracted, addedPlugins.size());
+            return new ImportResult(sum, addedPlugins);
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tmpZip.delete();
+        }
     }
 
     private static String detectDataPrefix(List<String> entries) {
-        // If any entry sits inside ".../Data/<file>", strip up through "Data/"
         for (String e : entries) {
             String lo = e.toLowerCase(Locale.US);
             if (lo.startsWith("data/")) return e.substring(0, 5);
             int idx = lo.indexOf("/data/");
             if (idx > 0) return e.substring(0, idx + 6);
         }
-        // If every entry shares a single top-level folder containing an .esp/.esm/meshes/textures/sound/scripts
         String common = null;
         for (String e : entries) {
             int slash = e.indexOf('/');
@@ -402,7 +550,7 @@ public final class ModManager {
     }
 
     private static void copyStream(InputStream in, FileOutputStream out) throws Exception {
-        byte[] buf = new byte[32768];
+        byte[] buf = new byte[262144];
         int n;
         while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
     }
