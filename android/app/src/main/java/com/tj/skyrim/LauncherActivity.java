@@ -1,30 +1,48 @@
 package com.tj.skyrim;
 
-import android.app.Activity;
-import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Point;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.AdapterView;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -35,31 +53,80 @@ import java.io.Writer;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
-/* Start screen, in the spirit of the PC SkyrimLauncher: pick the folder that
- * holds the Skyrim install, set the graphics options, press Play. The options
- * are written to SkyrimPrefs.ini (where the game reads them) before the game
- * starts; the folder is passed to the native side as argv[1]. */
-public class LauncherActivity extends Activity {
-    private static final int REQ_FOLDER = 1, REQ_PERM = 2;
-    private SharedPreferences prefs;
-    private TextView folderText, folderStatus;
-    private Button playButton;
-    private boolean pendingPick, pendingPlay;  /* continue once the storage prompt is answered */
-    private boolean askedAllFiles;
-    private final Map<String, Spinner> spinners = new LinkedHashMap<>();
-    private final Map<String, CheckBox> checks = new LinkedHashMap<>();
+/* Tabbed landscape launcher for Skyrim (2011) on Android:
+ * Left navigation rail (Play, Graphics, Mods, Controls) with full physical
+ * gamepad navigation (LB/RB tabs, D-Pad/Stick focus, A select, Start play),
+ * PE32 DRM-free copy support, TES4 mod manager & .zip importer, FPS HUD
+ * settings, and live controller diagnostics. */
+public class LauncherActivity extends Activity implements InputManager.InputDeviceListener {
+    private static final int REQ_FOLDER = 1, REQ_PERM = 2, REQ_MOD = 3;
 
-    /* option key -> labels, and the INI values each label stands for */
-    private static final String[] PRESETS = {"Low", "Medium", "High", "Ultra"};
+    // Nordic Obsidian & Parchment Gold palette (all text >= 4.5:1 contrast)
+    private static final int COL_BG = Color.rgb(17, 19, 23);          // #111317
+    private static final int COL_RAIL = Color.rgb(23, 26, 33);        // #171A21
+    private static final int COL_SURFACE = Color.rgb(26, 30, 38);     // #1A1E26
+    private static final int COL_SURFACE_HI = Color.rgb(37, 43, 54);  // #252B36
+    private static final int COL_BORDER = Color.rgb(42, 48, 60);      // #2A303C
+    private static final int COL_GOLD = Color.rgb(212, 175, 106);     // #D4AF6A
+    private static final int COL_GOLD_HI = Color.rgb(232, 197, 130);  // #E8C582
+    private static final int COL_ON_GOLD = Color.rgb(19, 17, 14);     // #13110E
+    private static final int COL_TEXT = Color.rgb(237, 232, 220);     // #EDE8DC
+    private static final int COL_SUBTEXT = Color.rgb(157, 165, 180);  // #9DA5B4
+    private static final int COL_OK = Color.rgb(126, 211, 137);       // #7ED389
+    private static final int COL_WARN = Color.rgb(229, 192, 123);     // #E5C07B
+    private static final int COL_ERR = Color.rgb(229, 115, 115);      // #E57373
+
+    private static final int TAB_PLAY = 0, TAB_GRAPHICS = 1, TAB_MODS = 2, TAB_CONTROLS = 3;
+    private static final String[] TAB_NAMES = {"Jogar", "Gráficos", "Mods", "Controles"};
+
+    private static final String[] PRESETS = {"Baixo", "Médio", "Alto", "Ultra"};
     private static final String[] PRESET_FILES = {"low.ini", "medium.ini", "high.ini", "VeryHigh.ini"};
     private static final int[] MODE_HEIGHTS = {1080, 900, 720, 648, 576, 540, 480, 432, 360, 288, 270, 216, 180, 144, 108};
-
-    // Aspect ratio of the picture. Very wide phones (20:9 and up) show the game
-    // at 16:9 or so with black bars instead of stretching its UI to the edges.
-    private static final String[] ASPECTS = {"16:9", "16:10", "4:3", "21:9", "Screen"};
+    private static final String[] ASPECTS = {"16:9", "16:10", "4:3", "21:9", "Tela cheia"};
     private static final int[][] ASPECT_V = {{16, 9}, {16, 10}, {4, 3}, {21, 9}, {0, 0}};
+    private static final String[] AA = {"Desligado", "2x", "4x", "8x"};
+    private static final int[] AA_V = {1, 2, 4, 8};
+    private static final String[] ANISO = {"Desligado", "2x", "4x", "8x", "16x"};
+    private static final int[] ANISO_V = {1, 2, 4, 8, 16};
+    private static final String[] TEXQ = {"Baixa", "Média", "Alta"};
+    private static final int[] TEXQ_V = {2, 1, 0};
+    private static final String[] SHADOW = {"Baixa", "Média", "Alta", "Ultra"};
+    private static final int[] SHADOW_V = {512, 1024, 2048, 4096};
+    private static final String[] DECALS = {"Nenhum", "Baixo", "Médio", "Alto"};
+    private static final int[] DECALS_V = {0, 100, 250, 1000};
+    private static final String[] BLUR = {"Baixo", "Médio", "Alto"};
+    private static final String[] FADE = {"Curto", "Médio", "Longo", "Muito longo"};
+    private static final String[] FADE_V = {"2.5", "4.5", "6.5", "9.0"};
+    private static final String[] FPS_MODES = {"Desligado", "FPS", "FPS + Frametime", "DXVK Completo"};
+    private static final String[] FPS_CORNERS = {"Topo direita", "Topo esquerda", "Base direita", "Base esquerda"};
+    private static final String[] DEADZONES = {"0%", "5%", "10%", "15%", "20%", "25%"};
+    private static final int[] DEADZONE_V = {0, 5, 10, 15, 20, 25};
+
+    private SharedPreferences prefs;
+    private InputManager inputManager;
+    private int currentTab = TAB_PLAY;
+    private boolean pendingPick, pendingPlay, pendingModImport;
+    private boolean askedAllFiles;
+    private boolean folderReady;
+    private String detectedExeNote = "";
+
+    private final Map<String, Spinner> spinners = new LinkedHashMap<>();
+    private final Map<String, Switch> switches = new LinkedHashMap<>();
+    private final LinearLayout[] tabButtons = new LinearLayout[4];
+    private final TextView[] tabLabels = new TextView[4];
+    private final TextView[] tabBadges = new TextView[4];
+    private final View[] tabPages = new View[4];
+
+    private Button playButton;
+    private TextView folderText, folderStatus, summaryText, diagText;
+    private TextView modsSummaryText, modsAlertText;
+    private LinearLayout modsListContainer;
+    private Button disableHighResBtn;
+    private TextView padStatusText, padLiveText;
+    private List<ModManager.Plugin> plugins = new ArrayList<>();
 
     private int[] screen() {
         Point sz = new Point();
@@ -67,15 +134,13 @@ public class LauncherActivity extends Activity {
         return new int[]{Math.max(sz.x, sz.y), Math.min(sz.x, sz.y)};
     }
 
-    // Must match bridge_scaled_mode in runtime/d3d9_bridge.cpp: the game only
-    // accepts a size from the display mode list.
     private int[][] modes(int aspect) {
         int[] s = screen();
         int w = s[0], h = s[1];
         int an = ASPECT_V[aspect][0], ad = ASPECT_V[aspect][1];
         if (an == 0) { an = w; ad = h; }
         int top = (int) Math.min(h, (long) w * ad / an);
-        java.util.ArrayList<int[]> l = new java.util.ArrayList<>();
+        ArrayList<int[]> l = new ArrayList<>();
         l.add(new int[]{(int) ((long) top * an / ad) & ~1, top});
         for (int mh : MODE_HEIGHTS)
             if (mh < top) l.add(new int[]{(int) ((long) mh * an / ad) & ~1, mh});
@@ -92,163 +157,607 @@ public class LauncherActivity extends Activity {
         for (int i = 0; i < m.length; i++) if (m[i][1] <= 540) return i;
         return m.length - 1;
     }
-    private static final String[] AA = {"Off", "2x", "4x", "8x"};
-    private static final int[] AA_V = {1, 2, 4, 8};
-    private static final String[] ANISO = {"Off", "2x", "4x", "8x", "16x"};
-    private static final int[] ANISO_V = {1, 2, 4, 8, 16};
-    private static final String[] TEXQ = {"Low", "Medium", "High"};
-    private static final int[] TEXQ_V = {2, 1, 0};  // iTexMipMapSkip
-    private static final String[] SHADOW = {"Low", "Medium", "High", "Ultra"};
-    private static final int[] SHADOW_V = {512, 1024, 2048, 4096};
-    private static final String[] DECALS = {"None", "Low", "Medium", "High"};
-    private static final int[] DECALS_V = {0, 100, 250, 1000};
-    private static final String[] BLUR = {"Low", "Medium", "High"};
-    private static final String[] FADE = {"Short", "Medium", "Far", "Very far"};
-    private static final String[] FADE_V = {"2.5", "4.5", "6.5", "9.0"};
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         buildUi();
-        refreshFolder();
+        selectTab(TAB_PLAY, false);
+        refreshAll();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        refreshFolder();
+        if (inputManager != null) inputManager.registerInputDeviceListener(this, null);
+        refreshAll();
     }
 
+    @Override
+    protected void onPause() {
+        if (inputManager != null) inputManager.unregisterInputDeviceListener(this);
+        super.onPause();
+    }
+
+    @Override public void onInputDeviceAdded(int id) { refreshControllers(); }
+    @Override public void onInputDeviceRemoved(int id) { refreshControllers(); }
+    @Override public void onInputDeviceChanged(int id) { refreshControllers(); }
+
+    // ---- Full physical gamepad navigation across the launcher ----
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int kc = e.getKeyCode();
+        if (isGamepadEvent(e)) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                updateLivePad("Botão: " + keyLabel(kc));
+                if (kc == KeyEvent.KEYCODE_BUTTON_L1) {
+                    selectTab((currentTab + 3) % 4, true);
+                    return true;
+                }
+                if (kc == KeyEvent.KEYCODE_BUTTON_R1) {
+                    selectTab((currentTab + 1) % 4, true);
+                    return true;
+                }
+                if (kc == KeyEvent.KEYCODE_BUTTON_START && folderReady) {
+                    play();
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if ((ev.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                && ev.getAction() == MotionEvent.ACTION_MOVE) {
+            float lx = ev.getAxisValue(MotionEvent.AXIS_X);
+            float ly = ev.getAxisValue(MotionEvent.AXIS_Y);
+            float rx = ev.getAxisValue(MotionEvent.AXIS_Z);
+            float ry = ev.getAxisValue(MotionEvent.AXIS_RZ);
+            float lt = Math.max(ev.getAxisValue(MotionEvent.AXIS_LTRIGGER), ev.getAxisValue(MotionEvent.AXIS_BRAKE));
+            float rt = Math.max(ev.getAxisValue(MotionEvent.AXIS_RTRIGGER), ev.getAxisValue(MotionEvent.AXIS_GAS));
+            if (Math.abs(lx) > 0.2f || Math.abs(ly) > 0.2f || Math.abs(rx) > 0.2f
+                    || Math.abs(ry) > 0.2f || lt > 0.1f || rt > 0.1f) {
+                updateLivePad(String.format(Locale.US,
+                        "Esq (%.2f, %.2f)  Dir (%.2f, %.2f)  LT %.0f%%  RT %.0f%%",
+                        lx, ly, rx, ry, lt * 100f, rt * 100f));
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    private static boolean isGamepadEvent(KeyEvent e) {
+        int src = e.getSource();
+        return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                || KeyEvent.isGamepadButton(e.getKeyCode());
+    }
+
+    private static String keyLabel(int kc) {
+        String s = KeyEvent.keyCodeToString(kc);
+        return s.startsWith("KEYCODE_") ? s.substring(8) : s;
+    }
+
+    private void updateLivePad(String msg) {
+        if (padLiveText != null) {
+            padLiveText.setText("Última entrada: " + msg);
+            padLiveText.setTextColor(COL_GOLD_HI);
+        }
+    }
+
+    // ---- Drawing & styling helpers (zero dependencies, crisp focus rings) ----
     private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
-    private TextView text(LinearLayout parent, String s, int sp, boolean bold) {
+    private Drawable rounded(int fill, int stroke, int strokeDp, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeDp > 0) d.setStroke(dp(strokeDp), stroke);
+        return d;
+    }
+
+    private Drawable interactiveBg(int normalFill, int pressedFill, int radiusDp, boolean outlined) {
+        StateListDrawable sld = new StateListDrawable();
+        sld.addState(new int[]{-android.R.attr.state_enabled},
+                rounded(Color.rgb(34, 38, 46), COL_BORDER, outlined ? 1 : 0, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_pressed},
+                rounded(pressedFill, COL_GOLD_HI, 2, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_focused},
+                rounded(pressedFill, COL_GOLD_HI, 2, radiusDp));
+        sld.addState(new int[]{},
+                rounded(normalFill, COL_BORDER, outlined ? 1 : 0, radiusDp));
+        return sld;
+    }
+
+    private Drawable pillBg(int fill, int border) {
+        return rounded(fill, border, 1, 999);
+    }
+
+    // Minimal 2dp-stroke geometric icon drawn on Canvas (consistent stroke, zero emojis)
+    private Drawable tabIcon(int tabIdx, int color) {
+        final int sz = dp(18);
+        final float sw = dp(2);
+        return new Drawable() {
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            {
+                p.setColor(color);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(sw);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setStrokeJoin(Paint.Join.ROUND);
+            }
+            @Override public void draw(Canvas c) {
+                float s = sz;
+                if (tabIdx == TAB_PLAY) {
+                    Path path = new Path();
+                    path.moveTo(s * 0.28f, s * 0.18f);
+                    path.lineTo(s * 0.82f, s * 0.50f);
+                    path.lineTo(s * 0.28f, s * 0.82f);
+                    path.close();
+                    c.drawPath(path, p);
+                } else if (tabIdx == TAB_GRAPHICS) {
+                    float[] ys = {s * 0.25f, s * 0.50f, s * 0.75f};
+                    float[] ks = {s * 0.35f, s * 0.68f, s * 0.45f};
+                    for (int i = 0; i < 3; i++) {
+                        c.drawLine(s * 0.14f, ys[i], s * 0.86f, ys[i], p);
+                        p.setStyle(Paint.Style.FILL);
+                        c.drawCircle(ks[i], ys[i], sw * 1.15f, p);
+                        p.setStyle(Paint.Style.STROKE);
+                    }
+                } else if (tabIdx == TAB_MODS) {
+                    Path top = new Path();
+                    top.moveTo(s * 0.50f, s * 0.16f);
+                    top.lineTo(s * 0.86f, s * 0.36f);
+                    top.lineTo(s * 0.50f, s * 0.56f);
+                    top.lineTo(s * 0.14f, s * 0.36f);
+                    top.close();
+                    c.drawPath(top, p);
+                    c.drawLine(s * 0.14f, s * 0.58f, s * 0.50f, s * 0.78f, p);
+                    c.drawLine(s * 0.86f, s * 0.58f, s * 0.50f, s * 0.78f, p);
+                } else {
+                    RectF body = new RectF(s * 0.12f, s * 0.28f, s * 0.88f, s * 0.74f);
+                    c.drawRoundRect(body, s * 0.22f, s * 0.22f, p);
+                    c.drawLine(s * 0.26f, s * 0.51f, s * 0.42f, s * 0.51f, p);
+                    c.drawLine(s * 0.34f, s * 0.43f, s * 0.34f, s * 0.59f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(s * 0.64f, s * 0.56f, sw * 0.85f, p);
+                    c.drawCircle(s * 0.74f, s * 0.46f, sw * 0.85f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                }
+            }
+            @Override public int getIntrinsicWidth() { return sz; }
+            @Override public int getIntrinsicHeight() { return sz; }
+            @Override public void setAlpha(int a) { p.setAlpha(a); }
+            @Override public void setColorFilter(ColorFilter cf) { p.setColorFilter(cf); }
+            @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        };
+    }
+
+    private TextView makeText(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
-        t.setTextSize(sp);
-        t.setTextColor(Color.rgb(230, 225, 210));
-        if (bold) t.setTypeface(null, android.graphics.Typeface.BOLD);
-        t.setPadding(0, dp(6), 0, dp(2));
-        parent.addView(t);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
 
-    private Spinner spinner(LinearLayout parent, String key, String label, String[] items, int def) {
+    private LinearLayout makePanel(LinearLayout parent, String title) {
+        if (title != null) {
+            TextView h = makeText(title, 14, COL_GOLD, true);
+            h.setPadding(dp(2), dp(14), 0, dp(6));
+            parent.addView(h);
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(rounded(COL_SURFACE, COL_BORDER, 1, 14));
+        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(6);
+        parent.addView(box, lp);
+        return box;
+    }
+
+    private View makeDivider() {
+        View d = new View(this);
+        d.setBackgroundColor(COL_BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(4);
+        lp.bottomMargin = dp(4);
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private Button makeActionButton(String label, boolean primary) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, primary ? 15 : 13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(primary ? COL_ON_GOLD : COL_TEXT);
+        b.setBackground(primary
+                ? interactiveBg(COL_GOLD, COL_GOLD_HI, 12, false)
+                : interactiveBg(COL_SURFACE_HI, Color.rgb(52, 60, 74), 10, true));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
+        b.setFocusable(true);
+        return b;
+    }
+
+    private Spinner addSpinnerRow(LinearLayout panel, String key, String label, String[] items, int def) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = new TextView(this);
-        t.setText(label);
-        t.setTextSize(16);
-        t.setTextColor(Color.rgb(230, 225, 210));
+        row.setMinimumHeight(dp(48));
+        TextView t = makeText(label, 14, COL_TEXT, false);
         row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
         Spinner s = new Spinner(this);
-        ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
-        a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        s.setBackground(interactiveBg(COL_SURFACE_HI, Color.rgb(48, 56, 70), 8, true));
+        s.setPadding(dp(10), dp(6), dp(10), dp(6));
+        s.setMinimumHeight(dp(42));
+        s.setFocusable(true);
+        ArrayAdapter<String> a = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            @Override public View getView(int pos, View cv, ViewGroup p) {
+                TextView tv = (TextView) super.getView(pos, cv, p);
+                tv.setTextColor(COL_TEXT);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                return tv;
+            }
+            @Override public View getDropDownView(int pos, View cv, ViewGroup p) {
+                TextView tv = (TextView) super.getDropDownView(pos, cv, p);
+                tv.setTextColor(COL_TEXT);
+                tv.setBackgroundColor(COL_SURFACE_HI);
+                tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                return tv;
+            }
+        };
         s.setAdapter(a);
         s.setSelection(Math.min(prefs.getInt(key, def), items.length - 1));
-        row.addView(s, new LinearLayout.LayoutParams(dp(180), ViewGroup.LayoutParams.WRAP_CONTENT));
-        parent.addView(row);
+        row.addView(s, new LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(row);
         spinners.put(key, s);
         return s;
     }
 
-    private CheckBox check(LinearLayout parent, String key, String label, boolean def) {
-        CheckBox c = new CheckBox(this);
-        c.setText(label);
-        c.setTextSize(16);
-        c.setTextColor(Color.rgb(230, 225, 210));
-        c.setChecked(prefs.getBoolean(key, def));
-        parent.addView(c);
-        checks.put(key, c);
-        return c;
+    private Switch addSwitchRow(LinearLayout panel, String key, String label, String subtitle, boolean def) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(48));
+        row.setPadding(dp(4), dp(4), dp(4), dp(4));
+        row.setBackground(interactiveBg(Color.TRANSPARENT, COL_SURFACE_HI, 8, false));
+        row.setFocusable(true);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(makeText(label, 14, COL_TEXT, false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            texts.addView(makeText(subtitle, 12, COL_SUBTEXT, false));
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(prefs.getBoolean(key, def));
+        sw.setFocusable(false);
+        row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
+        row.addView(sw);
+        panel.addView(row);
+        switches.put(key, sw);
+        return sw;
     }
 
+    // ---- Main UI scaffold: Left Navigation Rail + Right Scrollable Content ----
     private void buildUi() {
-        ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(Color.rgb(24, 22, 20));
-        LinearLayout root = new LinearLayout(this);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.HORIZONTAL);
+        shell.setBackgroundColor(COL_BG);
+        if (Build.VERSION.SDK_INT >= 20) {
+            shell.setOnApplyWindowInsetsListener((v, insets) -> {
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                return insets;
+            });
+        }
+
+        // Left navigation rail
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setBackgroundColor(COL_RAIL);
+        rail.setPadding(dp(12), dp(14), dp(12), dp(14));
+        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.MATCH_PARENT);
+        shell.addView(rail, railLp);
+
+        // Brand block
+        TextView brand = makeText("Skyrim", 20, COL_TEXT, true);
+        brand.setPadding(dp(8), 0, dp(8), 0);
+        rail.addView(brand);
+        TextView sub = makeText("1.9.32 · Fork Pessoal", 11, COL_SUBTEXT, false);
+        sub.setPadding(dp(8), dp(1), dp(8), dp(14));
+        rail.addView(sub);
+
+        // Tab buttons
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout btn = new LinearLayout(this);
+            btn.setOrientation(LinearLayout.HORIZONTAL);
+            btn.setGravity(Gravity.CENTER_VERTICAL);
+            btn.setMinimumHeight(dp(48));
+            btn.setPadding(dp(12), dp(8), dp(10), dp(8));
+            btn.setFocusable(true);
+            btn.setOnClickListener(v -> selectTab(idx, false));
+
+            TextView lbl = makeText(TAB_NAMES[i], 14, COL_TEXT, true);
+            lbl.setCompoundDrawablePadding(dp(10));
+            lbl.setCompoundDrawablesWithIntrinsicBounds(tabIcon(i, COL_SUBTEXT), null, null, null);
+            btn.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            TextView badge = makeText("", 11, COL_SUBTEXT, true);
+            badge.setPadding(dp(7), dp(2), dp(7), dp(2));
+            badge.setVisibility(View.GONE);
+            btn.addView(badge);
+
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.bottomMargin = dp(4);
+            rail.addView(btn, blp);
+            tabButtons[i] = btn;
+            tabLabels[i] = lbl;
+            tabBadges[i] = badge;
+        }
+
+        // Push CTA to bottom
+        rail.addView(new View(this), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        TextView hint = makeText("LB / RB: abas  ·  Start: jogar", 11, COL_SUBTEXT, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(dp(4), dp(4), dp(4), dp(8));
+        rail.addView(hint);
+
+        playButton = makeActionButton("Jogar", true);
+        playButton.setMinimumHeight(dp(50));
+        playButton.setOnClickListener(v -> play());
+        rail.addView(playButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 1dp vertical separator between rail and content
+        View sep = new View(this);
+        sep.setBackgroundColor(COL_BORDER);
+        shell.addView(sep, new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Right content frame holding the 4 tab pages
+        FrameLayout content = new FrameLayout(this);
+        shell.addView(content, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        tabPages[TAB_PLAY] = buildPlayTab();
+        tabPages[TAB_GRAPHICS] = buildGraphicsTab();
+        tabPages[TAB_MODS] = buildModsTab();
+        tabPages[TAB_CONTROLS] = buildControlsTab();
+        for (View page : tabPages) {
+            content.addView(page, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        setContentView(shell);
+    }
+
+    private ScrollView wrapScroll(LinearLayout root) {
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(24), dp(16), dp(24), dp(24));
-        sv.addView(root);
+        root.setPadding(dp(22), dp(14), dp(22), dp(24));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return sv;
+    }
 
-        text(root, "Skyrim", 28, true);
+    private View buildPlayTab() {
+        LinearLayout root = new LinearLayout(this);
+        root.addView(makeText("Iniciar Skyrim", 20, COL_TEXT, true));
 
-        text(root, "Game folder", 20, true);
-        folderText = text(root, "", 14, false);
-        folderStatus = text(root, "", 14, false);
-        Button pick = new Button(this);
-        pick.setText("Choose Skyrim folder");
+        LinearLayout folderPanel = makePanel(root, "Pasta do jogo");
+        folderStatus = makeText("", 14, COL_OK, true);
+        folderPanel.addView(folderStatus);
+        folderText = makeText("", 12, COL_SUBTEXT, false);
+        folderText.setPadding(0, dp(4), 0, dp(10));
+        folderPanel.addView(folderText);
+
+        Button pick = makeActionButton("Escolher pasta do Skyrim", false);
         pick.setOnClickListener(v -> {
-            /* the game reads the folder with plain file calls: ask for file
-             * access first (only shown once), then pick */
             if (hasStorage()) openPicker();
             else { pendingPick = true; requestStorage(); }
         });
-        root.addView(pick);
+        folderPanel.addView(pick, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        text(root, "Options", 20, true);
-        Spinner preset = spinner(root, "preset", "Detail", PRESETS, 0);
-        Spinner aspect = spinner(root, "aspect", "Aspect ratio", ASPECTS, 0);
+        LinearLayout summaryPanel = makePanel(root, "Resumo da sessão");
+        summaryText = makeText("", 13, COL_TEXT, false);
+        summaryText.setLineSpacing(dp(3), 1.0f);
+        summaryPanel.addView(summaryText);
+
+        LinearLayout diagPanel = makePanel(root, "Verificação do ambiente");
+        diagText = makeText("", 12, COL_SUBTEXT, false);
+        diagText.setLineSpacing(dp(3), 1.0f);
+        diagPanel.addView(diagText);
+
+        return wrapScroll(root);
+    }
+
+    private View buildGraphicsTab() {
+        LinearLayout root = new LinearLayout(this);
+        root.addView(makeText("Gráficos e desempenho", 20, COL_TEXT, true));
+
+        LinearLayout displayPanel = makePanel(root, "Tela e desempenho");
+        Spinner preset = addSpinnerRow(displayPanel, "preset", "Predefinição", PRESETS, 0);
+        Spinner aspect = addSpinnerRow(displayPanel, "aspect", "Proporção", ASPECTS, 0);
         int[][] m = modes(aspect.getSelectedItemPosition());
-        Spinner res = spinner(root, "res", "Resolution", modeNames(m), defaultMode(m));
+        Spinner res = addSpinnerRow(displayPanel, "res", "Resolução", modeNames(m), defaultMode(m));
         aspect.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             boolean first = true;
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 if (first) { first = false; return; }
-                // keep the same height where the new list has it
-                int oldH = modes(prefs.getInt("aspectShown", 0))[Math.max(0, res.getSelectedItemPosition())][1];
+                int oldIdx = Math.max(0, res.getSelectedItemPosition());
+                int[][] prevModes = modes(prefs.getInt("aspectShown", 0));
+                int oldH = prevModes[Math.min(oldIdx, prevModes.length - 1)][1];
                 int[][] nm = modes(pos);
-                ArrayAdapter<String> a = new ArrayAdapter<>(LauncherActivity.this,
-                        android.R.layout.simple_spinner_item, modeNames(nm));
-                a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                ArrayAdapter<String> a = new ArrayAdapter<String>(LauncherActivity.this,
+                        android.R.layout.simple_spinner_item, modeNames(nm)) {
+                    @Override public View getView(int p2, View cv, ViewGroup pr) {
+                        TextView tv = (TextView) super.getView(p2, cv, pr);
+                        tv.setTextColor(COL_TEXT);
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                        return tv;
+                    }
+                    @Override public View getDropDownView(int p2, View cv, ViewGroup pr) {
+                        TextView tv = (TextView) super.getDropDownView(p2, cv, pr);
+                        tv.setTextColor(COL_TEXT);
+                        tv.setBackgroundColor(COL_SURFACE_HI);
+                        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+                        return tv;
+                    }
+                };
                 res.setAdapter(a);
                 int pick = defaultMode(nm);
                 for (int i = 0; i < nm.length; i++) if (nm[i][1] == oldH) pick = i;
                 res.setSelection(pick);
                 prefs.edit().putInt("aspectShown", pos).apply();
+                refreshSummary();
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
         prefs.edit().putInt("aspectShown", aspect.getSelectedItemPosition()).apply();
-        spinner(root, "aa", "Antialiasing", AA, 0);
-        spinner(root, "aniso", "Anisotropic filtering", ANISO, 0);
-        spinner(root, "texq", "Texture quality", TEXQ, 1);
-        spinner(root, "shadow", "Shadow detail", SHADOW, 0);
-        spinner(root, "decals", "Decal quantity", DECALS, 0);
-        spinner(root, "blur", "Radial blur quality", BLUR, 0);
-        spinner(root, "fade", "Object fade distance", FADE, 0);
-        check(root, "fxaa", "FXAA", false);
-        check(root, "vsync", "Vertical sync", true);
-        check(root, "touch", "Touch controls", true);
-        check(root, "nintendo", "Nintendo button layout (A/B, X/Y swapped)", false);
+        addSwitchRow(displayPanel, "vsync", "Sincronização vertical (VSync)", "Evita cortes na imagem", true);
+        addSwitchRow(displayPanel, "fxaa", "FXAA", "Suavização leve pós-processada", false);
+
+        LinearLayout hudPanel = makePanel(root, "Contador de FPS");
+        addSpinnerRow(hudPanel, "fps_mode", "Exibição na tela", FPS_MODES, 1);
+        addSpinnerRow(hudPanel, "fps_corner", "Posição do contador", FPS_CORNERS, 0);
+
+        LinearLayout qualityPanel = makePanel(root, "Qualidade visual");
+        addSpinnerRow(qualityPanel, "aa", "Antialiasing (MSAA)", AA, 0);
+        addSpinnerRow(qualityPanel, "aniso", "Filtro anisotrópico", ANISO, 0);
+        addSpinnerRow(qualityPanel, "texq", "Qualidade de texturas", TEXQ, 1);
+        addSpinnerRow(qualityPanel, "shadow", "Detalhe de sombras", SHADOW, 0);
+        addSpinnerRow(qualityPanel, "decals", "Quantidade de decals", DECALS, 0);
+        addSpinnerRow(qualityPanel, "blur", "Radial blur", BLUR, 0);
+        addSpinnerRow(qualityPanel, "fade", "Distância de fade", FADE, 0);
+
         preset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             boolean first = true;
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                if (first) { first = false; return; }  // initial selection is not a user change
+                if (first) { first = false; return; }
                 applyPreset(pos);
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
 
-        playButton = new Button(this);
-        playButton.setText("Play");
-        playButton.setTextSize(22);
-        playButton.setOnClickListener(v -> play());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
-        lp.topMargin = dp(16);
-        root.addView(playButton, lp);
-        setContentView(sv);
+        return wrapScroll(root);
     }
 
-    /* Choosing a preset sets the detail options to what the PC launcher's preset does. */
+    private View buildModsTab() {
+        LinearLayout root = new LinearLayout(this);
+        root.addView(makeText("Mods e ordem de carga", 20, COL_TEXT, true));
+
+        LinearLayout headPanel = makePanel(root, "Gerenciador de plugins (.esm / .esp)");
+        modsSummaryText = makeText("Escolha a pasta do jogo para carregar os plugins.", 13, COL_TEXT, false);
+        headPanel.addView(modsSummaryText);
+        modsAlertText = makeText("", 12, COL_WARN, false);
+        modsAlertText.setPadding(0, dp(4), 0, dp(8));
+        modsAlertText.setVisibility(View.GONE);
+        headPanel.addView(modsAlertText);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(8), 0, 0);
+
+        Button importBtn = makeActionButton("Importar Mod (.zip/.esp)", true);
+        importBtn.setOnClickListener(v -> {
+            if (!hasStorage()) { pendingModImport = true; requestStorage(); return; }
+            openModPicker();
+        });
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp1.rightMargin = dp(8);
+        actions.addView(importBtn, lp1);
+
+        Button sortBtn = makeActionButton("Ordenar ESMs", false);
+        sortBtn.setOnClickListener(v -> {
+            ModManager.sortMastersFirst(plugins);
+            persistMods();
+            renderModsList();
+        });
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp2.rightMargin = dp(8);
+        actions.addView(sortBtn, lp2);
+
+        disableHighResBtn = makeActionButton("Desativar HighRes", false);
+        disableHighResBtn.setOnClickListener(v -> {
+            for (ModManager.Plugin p : plugins) if (p.isHighResPack) p.enabled = false;
+            persistMods();
+            renderModsList();
+        });
+        actions.addView(disableHighResBtn);
+        headPanel.addView(actions);
+
+        modsListContainer = makePanel(root, "Ordem de carregamento (Data/)");
+        return wrapScroll(root);
+    }
+
+    private View buildControlsTab() {
+        LinearLayout root = new LinearLayout(this);
+        root.addView(makeText("Controles e gamepad", 20, COL_TEXT, true));
+
+        LinearLayout padPanel = makePanel(root, "Controle físico conectado");
+        padStatusText = makeText("", 14, COL_TEXT, true);
+        padPanel.addView(padStatusText);
+        padLiveText = makeText("Pressione qualquer botão ou analógico do controle para testar ao vivo.", 12, COL_SUBTEXT, false);
+        padLiveText.setPadding(0, dp(6), 0, 0);
+        padPanel.addView(padLiveText);
+
+        LinearLayout cfgPanel = makePanel(root, "Ajustes do controle");
+        addSwitchRow(cfgPanel, "nintendo", "Layout Nintendo (trocar A/B e X/Y)",
+                "Inverte botões frontais em controles estilo Switch/Nintendo", false);
+        addSpinnerRow(cfgPanel, "deadzone", "Zona morta dos analógicos", DEADZONES, 2); // 10%
+        addSwitchRow(cfgPanel, "invert_y", "Inverter eixo Y da câmera",
+                "Inverte olhar para cima/baixo no analógico direito", false);
+        addSwitchRow(cfgPanel, "rumble", "Vibração (Rumble)",
+                "Feedback tátil no controle quando suportado", true);
+
+        LinearLayout touchPanel = makePanel(root, "Controles na tela (Touch)");
+        addSwitchRow(touchPanel, "touch", "Ativar overlay touch",
+                "Botões virtuais e analógico na tela", true);
+        addSwitchRow(touchPanel, "auto_hide_touch", "Ocultar touch ao usar controle físico",
+                "Esconde botões virtuais automaticamente; tocar na tela reexibe", true);
+
+        return wrapScroll(root);
+    }
+
+    private void selectTab(int idx, boolean focusContent) {
+        currentTab = idx;
+        for (int i = 0; i < 4; i++) {
+            boolean active = (i == idx);
+            tabPages[i].setVisibility(active ? View.VISIBLE : View.GONE);
+            tabButtons[i].setBackground(interactiveBg(
+                    active ? COL_SURFACE_HI : Color.TRANSPARENT, COL_SURFACE_HI, 12, active));
+            tabLabels[i].setTextColor(active ? COL_GOLD_HI : COL_TEXT);
+            tabLabels[i].setCompoundDrawablesWithIntrinsicBounds(
+                    tabIcon(i, active ? COL_GOLD_HI : COL_SUBTEXT), null, null, null);
+        }
+        if (idx == TAB_MODS) renderModsList();
+        if (idx == TAB_CONTROLS) refreshControllers();
+        if (idx == TAB_PLAY) refreshSummary();
+        if (focusContent) tabPages[idx].requestFocus();
+    }
+
     private void applyPreset(int p) {
         int[] tex = {1, 1, 2, 2}, shadow = {0, 1, 2, 3}, decals = {0, 1, 2, 3}, blur = {0, 1, 2, 2},
-              fade = {0, 1, 2, 3}, aa = {0, 0, 2, 3}, aniso = {0, 2, 3, 4};
-        boolean[] fxaa = {false, false, false, false};
-        // texture index: 0 low,1 medium,2 high (TEXQ order)
+                fade = {0, 1, 2, 3}, aa = {0, 0, 2, 3}, aniso = {0, 2, 3, 4};
         spinners.get("texq").setSelection(tex[p]);
         spinners.get("shadow").setSelection(shadow[p]);
         spinners.get("decals").setSelection(decals[p]);
@@ -256,20 +765,17 @@ public class LauncherActivity extends Activity {
         spinners.get("fade").setSelection(fade[p]);
         spinners.get("aa").setSelection(aa[p]);
         spinners.get("aniso").setSelection(aniso[p]);
-        checks.get("fxaa").setChecked(fxaa[p]);
+        switches.get("fxaa").setChecked(false);
     }
 
-    /* Storage: the app targets API 29 with legacy storage, so the normal
-     * "allow access to files" prompt gives the game plain file access. Only
-     * if this Android ignores legacy storage and the folder still can't be
-     * read is all-files access asked for (once, automatically). */
+    // ---- Storage & Pickers ----
     private boolean hasStorage() {
         return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
                 || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
     }
 
     private void requestStorage() {
-        requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE,
+        requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_PERM);
     }
 
@@ -280,13 +786,13 @@ public class LauncherActivity extends Activity {
         boolean ok = hasStorage();
         if (ok && pendingPick) openPicker();
         if (ok && pendingPlay) play();
-        pendingPick = pendingPlay = false;
-        refreshFolder();
+        if (ok && pendingModImport) openModPicker();
+        pendingPick = pendingPlay = pendingModImport = false;
+        refreshAll();
     }
 
-    /* folder exists but its files can't be read: legacy storage was refused */
     private boolean unreadable(List<String> bad) {
-        for (String b : bad) if (b.startsWith("cannot read")) return true;
+        for (String b : bad) if (b.startsWith("cannot read") || b.startsWith("sem permissão")) return true;
         return false;
     }
 
@@ -296,9 +802,8 @@ public class LauncherActivity extends Activity {
 
     private void requestAllFiles() {
         try {
-            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(i);
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
         } catch (Exception e) {
             startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
         }
@@ -308,24 +813,56 @@ public class LauncherActivity extends Activity {
         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER);
     }
 
+    private void openModPicker() {
+        String folder = prefs.getString("folder", null);
+        if (folder == null || !new File(folder).isDirectory()) {
+            modsAlertText.setText("Escolha primeiro a pasta do Skyrim na aba Jogar.");
+            modsAlertText.setTextColor(COL_ERR);
+            modsAlertText.setVisibility(View.VISIBLE);
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_MOD);
+    }
+
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != REQ_FOLDER || res != RESULT_OK || data == null || data.getData() == null) return;
-        String path = treeToPath(data.getData());
-        if (path == null) {
-            folderStatus.setText("That location is not a plain folder on this device; choose one on internal storage or the SD card.");
-            return;
-        }
-        prefs.edit().putString("folder", path).apply();
-        refreshFolder();
-        if (!askedAllFiles && !hasAllFiles() && unreadable(checkFolder(path))) {
-            askedAllFiles = true;
-            requestAllFiles();
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (req == REQ_FOLDER) {
+            String path = treeToPath(data.getData());
+            if (path == null) {
+                folderStatus.setText("Local inválido: selecione uma pasta no armazenamento interno ou cartão SD.");
+                folderStatus.setTextColor(COL_ERR);
+                return;
+            }
+            prefs.edit().putString("folder", path).apply();
+            refreshAll();
+            if (!askedAllFiles && !hasAllFiles() && unreadable(checkFolder(path))) {
+                askedAllFiles = true;
+                requestAllFiles();
+            }
+        } else if (req == REQ_MOD) {
+            String folder = prefs.getString("folder", null);
+            if (folder == null) return;
+            try {
+                String msg = ModManager.importModUri(getContentResolver(), data.getData(), new File(folder));
+                plugins = ModManager.scanPlugins(new File(folder));
+                persistMods();
+                renderModsList();
+                modsAlertText.setText("Importado: " + msg);
+                modsAlertText.setTextColor(COL_OK);
+                modsAlertText.setVisibility(View.VISIBLE);
+            } catch (Exception ex) {
+                modsAlertText.setText("Falha ao importar mod: " + ex.getMessage());
+                modsAlertText.setTextColor(COL_ERR);
+                modsAlertText.setVisibility(View.VISIBLE);
+            }
         }
     }
 
-    /* content://...tree/primary:Games/Skyrim -> /storage/emulated/0/Games/Skyrim */
     private static String treeToPath(Uri tree) {
         String id;
         try { id = DocumentsContract.getTreeDocumentId(tree); } catch (Exception e) { return null; }
@@ -337,6 +874,7 @@ public class LauncherActivity extends Activity {
         return rel.isEmpty() ? base : base + "/" + rel;
     }
 
+    // ---- PE32 header validation (accepts personal/DRM-free & Steamless copies) ----
     private static File findCi(File dir, String name) {
         if (dir == null || !dir.isDirectory()) return null;
         File f = new File(dir, name);
@@ -358,33 +896,21 @@ public class LauncherActivity extends Activity {
     }
 
     private static final class PeInfo {
-        boolean readable;
-        boolean validPe;
-        boolean is32;
-        boolean is64;
-        boolean hasBind;
-        long timestamp;
-        long entry;
-        long imageSize;
+        boolean readable, validPe, is32, is64, hasBind;
+        long timestamp, entry, imageSize;
     }
 
-    private static int u16(byte[] b, int o) {
-        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
-    }
-
+    private static int u16(byte[] b, int o) { return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8); }
     private static long u32(byte[] b, int o) {
         return (b[o] & 0xFFL) | ((b[o + 1] & 0xFFL) << 8)
                 | ((b[o + 2] & 0xFFL) << 16) | ((b[o + 3] & 0xFFL) << 24);
     }
 
-    /* Reads PE headers (no full-file hash) to validate 32-bit x86 vs 64-bit SE/GOG
-     * and detect SteamStub (.bind) without locking to a Steam-only SHA-1. */
     private static PeInfo inspectPe(File f) {
         PeInfo p = new PeInfo();
         byte[] hdr = new byte[4096];
-        int got;
-        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
-            got = 0;
+        int got = 0;
+        try (java.io.InputStream in = new FileInputStream(f)) {
             while (got < hdr.length) {
                 int n = in.read(hdr, got, hdr.length - got);
                 if (n <= 0) break;
@@ -400,18 +926,15 @@ public class LauncherActivity extends Activity {
         int pe = (int) peOffL;
         if (u32(hdr, pe) != 0x4550L) return p;
         p.validPe = true;
-        int machine = u16(hdr, pe + 4);
-        int nsec = u16(hdr, pe + 6);
+        int machine = u16(hdr, pe + 4), nsec = u16(hdr, pe + 6);
         p.timestamp = u32(hdr, pe + 8);
-        int optsz = u16(hdr, pe + 20);
-        int opt = pe + 24;
+        int optsz = u16(hdr, pe + 20), opt = pe + 24;
         if (opt + optsz > got || optsz < 64) return p;
         int magic = u16(hdr, opt);
         p.is64 = (machine == 0x8664 || magic == 0x020B);
         p.is32 = (machine == 0x014C && magic == 0x010B);
         if (p.is32) {
-            long epRva = u32(hdr, opt + 16);
-            long base = u32(hdr, opt + 28);
+            long epRva = u32(hdr, opt + 16), base = u32(hdr, opt + 28);
             p.entry = epRva != 0 ? base + epRva : 0;
             p.imageSize = u32(hdr, opt + 56);
         }
@@ -419,36 +942,26 @@ public class LauncherActivity extends Activity {
         for (int i = 0; i < nsec && sec + 40 * (i + 1) <= got; i++) {
             int o = sec + 40 * i;
             if (hdr[o] == '.' && hdr[o + 1] == 'b' && hdr[o + 2] == 'i'
-                    && hdr[o + 3] == 'n' && hdr[o + 4] == 'd' && hdr[o + 5] == 0) {
-                p.hasBind = true;
-            }
+                    && hdr[o + 3] == 'n' && hdr[o + 4] == 'd' && hdr[o + 5] == 0) p.hasBind = true;
         }
         return p;
     }
 
-    private String detectedExeNote = "";
-
-    /* Returns the list of problems with the folder (empty when it is ready). */
     private List<String> checkFolder(String path) {
         detectedExeNote = "";
         List<String> bad = new ArrayList<>();
-        if (path == null) { bad.add("no folder chosen"); return bad; }
+        if (path == null) { bad.add("nenhuma pasta selecionada"); return bad; }
         File d = new File(path);
-        if (!d.isDirectory()) { bad.add("folder not found"); return bad; }
+        if (!d.isDirectory()) { bad.add("pasta não encontrada"); return bad; }
         File data = findCi(d, "Data");
         File esm = data != null ? findCi(data, "Skyrim.esm") : null;
-        if (data == null) bad.add("Data folder missing");
-        else if (esm == null) bad.add(data.canRead() ? "Data/Skyrim.esm missing" : "cannot read the Data folder");
-        else if (!esm.canRead()) bad.add("cannot read Data/Skyrim.esm");
+        if (data == null) bad.add("pasta Data ausente");
+        else if (esm == null) bad.add(data.canRead() ? "Data/Skyrim.esm ausente" : "sem permissão para ler Data/");
+        else if (!esm.canRead()) bad.add("sem permissão para ler Data/Skyrim.esm");
 
-        // Accept unpacked Steam copies (TESV_unpacked.exe / TESV.exe.unpacked.exe)
-        // AND personal/DRM-free 32-bit TESV.exe copies without SteamStub (.bind).
         String[] candidates = {"TESV_unpacked.exe", "TESV.exe.unpacked.exe", "TESV.exe"};
-        File chosenExe = null;
+        File chosenExe = null, boundExe = null, badArchExe = null, unreadableExe = null;
         PeInfo chosenPe = null;
-        File boundExe = null;
-        File badArchExe = null;
-        File unreadableExe = null;
         for (String name : candidates) {
             File f = findCi(d, name);
             if (f == null || !f.isFile()) continue;
@@ -463,78 +976,312 @@ public class LauncherActivity extends Activity {
         if (chosenExe == null) {
             File se = findCi(d, "SkyrimSE.exe");
             if (se != null && se.isFile()) {
-                bad.add("SkyrimSE.exe (64-bit Special/Anniversary Edition / GOG) is not supported; requires 32-bit Skyrim (2011) TESV.exe");
+                bad.add("SkyrimSE.exe (64-bit Special/Anniversary Edition / GOG) incompatível — requer Skyrim 2011 32-bit (TESV.exe)");
             } else if (badArchExe != null) {
-                bad.add(badArchExe.getName() + " is not a 32-bit x86 Skyrim (2011) executable");
+                bad.add(badArchExe.getName() + " não é um executável 32-bit x86");
             } else if (boundExe != null) {
-                bad.add(boundExe.getName() + " is SteamStub-protected (.bind): unpack with Steamless into TESV_unpacked.exe or use a DRM-free TESV.exe");
+                bad.add(boundExe.getName() + " protegido por SteamStub (.bind) — desempacote com Steamless ou use TESV.exe DRM-free");
             } else if (unreadableExe != null) {
-                bad.add("cannot read " + unreadableExe.getName());
+                bad.add("sem permissão para ler " + unreadableExe.getName());
             } else {
-                bad.add("TESV.exe (or TESV_unpacked.exe) missing");
+                bad.add("TESV.exe (ou TESV_unpacked.exe) ausente");
             }
         } else {
-            boolean matchesBuild = (chosenPe.entry == BuildConfig.EXPECTED_EXE_ENTRY
-                    && chosenPe.timestamp == BuildConfig.EXPECTED_EXE_TIMESTAMP);
-            detectedExeNote = matchesBuild
-                    ? chosenExe.getName() + " (32-bit DRM-free, matches build)"
-                    : String.format("%s (32-bit custom build ep=0x%x ts=0x%x — rebuild APK from this exe if it crashes)",
+            boolean match = chosenPe.entry == BuildConfig.EXPECTED_EXE_ENTRY
+                    && chosenPe.timestamp == BuildConfig.EXPECTED_EXE_TIMESTAMP;
+            detectedExeNote = match
+                    ? chosenExe.getName() + " · 32-bit DRM-free (compatível com o build)"
+                    : String.format(Locale.US, "%s · 32-bit alternativo (ep=0x%x ts=0x%x)",
                             chosenExe.getName(), chosenPe.entry, chosenPe.timestamp);
         }
 
-        for (String n : new String[] {"d3dx9_42.dll", "X3DAudio1_7.dll", "binkw32.dll"}) {
+        for (String n : new String[]{"d3dx9_42.dll", "X3DAudio1_7.dll", "binkw32.dll"}) {
             File dll = findDll(d, n);
-            if (dll == null) {
-                bad.add(n + " missing (32-bit)");
-            } else {
+            if (dll == null) bad.add(n + " (32-bit) ausente");
+            else {
                 PeInfo dp = inspectPe(dll);
-                if (!dp.readable) bad.add("cannot read " + n);
-                else if (!dp.validPe || !dp.is32) bad.add(n + " is not 32-bit x86 (use SysWOW64 / DirectX Jun 2010 x86)");
+                if (!dp.readable) bad.add("sem permissão para ler " + n);
+                else if (!dp.validPe || !dp.is32) bad.add(n + " é 64-bit (substitua pela versão 32-bit x86)");
             }
         }
         return bad;
     }
 
-    private void refreshFolder() {
+    // ---- Refresh UI state ----
+    private void refreshAll() {
         String path = prefs.getString("folder", null);
-        folderText.setText(path == null ? "No folder chosen yet. Copy your Skyrim (2011) folder (TESV.exe DRM-free or TESV_unpacked.exe, Data/, and the 3 32-bit DLLs) "
-                + "anywhere outside Android/data, e.g. Internal storage/Skyrim, then choose it here." : path);
+        folderText.setText(path == null
+                ? "Nenhuma pasta selecionada. Escolha sua pasta do Skyrim (2011) com TESV.exe, Data/ e as 3 DLLs 32-bit."
+                : path);
         List<String> bad = checkFolder(path);
-        folderStatus.setText(bad.isEmpty()
-                ? (detectedExeNote.isEmpty() ? "Ready" : "Ready — " + detectedExeNote)
-                : "Not ready: " + String.join(", ", bad));
-        folderStatus.setTextColor(bad.isEmpty() ? Color.rgb(140, 200, 120) : Color.rgb(230, 150, 110));
-        playButton.setEnabled(bad.isEmpty());
+        folderReady = bad.isEmpty();
+        folderStatus.setText(folderReady ? "Pronto — " + detectedExeNote : "Pendências: " + String.join(" · ", bad));
+        folderStatus.setTextColor(folderReady ? COL_OK : COL_ERR);
+        playButton.setEnabled(folderReady);
+
+        if (path != null && new File(path).isDirectory()) {
+            plugins = ModManager.scanPlugins(new File(path));
+        } else {
+            plugins = new ArrayList<>();
+        }
+        renderModsList();
+        refreshControllers();
+        refreshSummary();
     }
 
+    private void refreshSummary() {
+        int activeMods = 0;
+        for (ModManager.Plugin p : plugins) if (p.enabled) activeMods++;
+        int[][] m = modes(sel("aspect"));
+        int[] mode = m[Math.min(sel("res"), m.length - 1)];
+        List<String> pads = listGamepads();
+        String padDesc = pads.isEmpty() ? "Touch / Nenhum controle conectado" : String.join(", ", pads);
+        summaryText.setText(String.format(Locale.US,
+                "Resolução: %dx%d (%s)  ·  Predefinição: %s\n"
+                + "Contador de FPS: %s  ·  Plugins ativos: %d / %d\n"
+                + "Controle: %s",
+                mode[0], mode[1], ASPECTS[sel("aspect")], PRESETS[sel("preset")],
+                FPS_MODES[sel("fps_mode")], activeMods, plugins.size(), padDesc));
+        diagText.setText(folderReady
+                ? "Executável PE32 validado · DLLs 32-bit OK · Decodificador de vozes xWMA (WMAv2/WMAPro) integrado · Plugins.txt via AppData/Local"
+                : "Corrija as pendências acima para habilitar o botão Jogar.");
+
+        // Update Mods badge on rail
+        if (plugins.isEmpty()) {
+            tabBadges[TAB_MODS].setVisibility(View.GONE);
+        } else {
+            tabBadges[TAB_MODS].setText(String.valueOf(activeMods));
+            tabBadges[TAB_MODS].setTextColor(COL_GOLD_HI);
+            tabBadges[TAB_MODS].setBackground(pillBg(COL_SURFACE, COL_BORDER));
+            tabBadges[TAB_MODS].setVisibility(View.VISIBLE);
+        }
+    }
+
+    private List<String> listGamepads() {
+        List<String> out = new ArrayList<>();
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int src = d.getSources();
+            boolean isPad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+            if (isPad && d.getName() != null && !out.contains(d.getName())) out.add(d.getName());
+        }
+        return out;
+    }
+
+    private void refreshControllers() {
+        List<String> pads = listGamepads();
+        if (pads.isEmpty()) {
+            padStatusText.setText("Nenhum controle físico detectado");
+            padStatusText.setTextColor(COL_SUBTEXT);
+            tabBadges[TAB_CONTROLS].setVisibility(View.GONE);
+        } else {
+            padStatusText.setText("Conectado: " + String.join(" · ", pads));
+            padStatusText.setTextColor(COL_OK);
+            tabBadges[TAB_CONTROLS].setText("ON");
+            tabBadges[TAB_CONTROLS].setTextColor(COL_OK);
+            tabBadges[TAB_CONTROLS].setBackground(pillBg(Color.rgb(24, 42, 30), Color.rgb(52, 92, 60)));
+            tabBadges[TAB_CONTROLS].setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void renderModsList() {
+        if (modsListContainer == null) return;
+        modsListContainer.removeAllViews();
+        if (plugins.isEmpty()) {
+            modsSummaryText.setText("Nenhum arquivo .esm ou .esp encontrado em Data/.");
+            modsListContainer.addView(makeText("Escolha a pasta do Skyrim na aba Jogar ou importe um mod acima.", 13, COL_SUBTEXT, false));
+            disableHighResBtn.setVisibility(View.GONE);
+            return;
+        }
+
+        int active = 0, missingCount = 0, seCount = 0;
+        boolean anyHighResActive = false;
+        for (ModManager.Plugin p : plugins) {
+            if (p.enabled) {
+                active++;
+                if (!p.missingMasters.isEmpty()) missingCount++;
+                if (p.formVersion >= 44 && !p.isOfficial) seCount++;
+                if (p.isHighResPack) anyHighResActive = true;
+            }
+        }
+        disableHighResBtn.setVisibility(anyHighResActive ? View.VISIBLE : View.GONE);
+        modsSummaryText.setText(String.format(Locale.US, "%d ativo(s) de %d plugin(s) em Data/", active, plugins.size()));
+
+        List<String> alerts = new ArrayList<>();
+        if (missingCount > 0) alerts.add(missingCount + " plugin(s) com dependência (master) ausente ou fora de ordem");
+        if (seCount > 0) alerts.add(seCount + " plugin(s) Form 44 (Special Edition) — podem causar crash em Skyrim 2011");
+        if (anyHighResActive) alerts.add("HighResTexturePack ativo (~4,7 GB) — desative se ocorrer fechamento por RAM");
+        if (!alerts.isEmpty()) {
+            modsAlertText.setText(String.join(" · ", alerts));
+            modsAlertText.setTextColor(missingCount > 0 ? COL_ERR : COL_WARN);
+            modsAlertText.setVisibility(View.VISIBLE);
+        } else if (modsAlertText.getText().length() == 0 || !modsAlertText.getText().toString().startsWith("Importado:")) {
+            modsAlertText.setVisibility(View.GONE);
+        }
+
+        for (int i = 0; i < plugins.size(); i++) {
+            if (i > 0) modsListContainer.addView(makeDivider());
+            modsListContainer.addView(buildModRow(i, plugins.get(i)));
+        }
+        refreshSummary();
+    }
+
+    private View buildModRow(final int index, final ModManager.Plugin p) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(52));
+        row.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+        CheckBox cb = new CheckBox(this);
+        cb.setChecked(p.enabled);
+        cb.setEnabled(!p.isLocked);
+        cb.setMinimumWidth(dp(48));
+        cb.setMinimumHeight(dp(48));
+        cb.setFocusable(true);
+        cb.setOnCheckedChangeListener((btn, checked) -> {
+            p.enabled = p.isLocked || checked;
+            persistMods();
+            renderModsList();
+        });
+        row.addView(cb);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(dp(4), 0, dp(8), 0);
+
+        LinearLayout titleLine = new LinearLayout(this);
+        titleLine.setOrientation(LinearLayout.HORIZONTAL);
+        titleLine.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView name = makeText(p.fileName, 14, p.enabled ? COL_TEXT : COL_SUBTEXT, p.isMaster || p.enabled);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        addPill(titleLine, p.isMaster ? "ESM" : "ESP", p.isMaster ? COL_GOLD_HI : COL_SUBTEXT, COL_SURFACE_HI);
+        if (p.hasBsa) addPill(titleLine, "BSA", COL_OK, Color.rgb(24, 38, 30));
+        if (p.formVersion >= 44 && !p.isOfficial) addPill(titleLine, "SE!", COL_WARN, Color.rgb(48, 38, 22));
+        info.addView(titleLine);
+
+        StringBuilder sub = new StringBuilder();
+        if (p.isLocked) sub.append("Base obrigatória");
+        else if (p.isHighResPack) sub.append("Pacote de texturas HD oficial");
+        else if (p.isOfficial) sub.append("Expansão / Update oficial");
+        else if (!p.author.isEmpty()) sub.append("Por ").append(p.author);
+        else sub.append(String.format(Locale.US, "%.1f KB", p.fileSize / 1024.0));
+
+        if (!p.missingMasters.isEmpty()) {
+            sub.append(" · FALTA: ").append(String.join(", ", p.missingMasters));
+        }
+        TextView subTv = makeText(sub.toString(), 11, p.missingMasters.isEmpty() ? COL_SUBTEXT : COL_ERR, false);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(subTv);
+        row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        // Up / Down load-order controls (44x44dp touch targets, skip Skyrim.esm at slot 0)
+        if (!p.isLocked) {
+            Button up = makeOrderBtn("↑", index > 1);
+            up.setOnClickListener(v -> movePlugin(index, index - 1));
+            Button down = makeOrderBtn("↓", index < plugins.size() - 1);
+            down.setOnClickListener(v -> movePlugin(index, index + 1));
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            ulp.rightMargin = dp(4);
+            row.addView(up, ulp);
+            row.addView(down, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        }
+        return row;
+    }
+
+    private void addPill(LinearLayout parent, String label, int textCol, int bgCol) {
+        TextView tv = makeText(label, 10, textCol, true);
+        tv.setBackground(pillBg(bgCol, COL_BORDER));
+        tv.setPadding(dp(7), dp(2), dp(7), dp(2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(5);
+        parent.addView(tv, lp);
+    }
+
+    private Button makeOrderBtn(String sym, boolean enabled) {
+        Button b = new Button(this);
+        b.setText(sym);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTextColor(enabled ? COL_TEXT : Color.rgb(80, 86, 98));
+        b.setBackground(interactiveBg(COL_SURFACE_HI, Color.rgb(52, 60, 74), 8, true));
+        b.setPadding(0, 0, 0, 0);
+        b.setEnabled(enabled);
+        b.setFocusable(enabled);
+        return b;
+    }
+
+    private void movePlugin(int from, int to) {
+        if (from <= 0 || to <= 0 || from >= plugins.size() || to >= plugins.size()) return;
+        ModManager.Plugin p = plugins.remove(from);
+        plugins.add(to, p);
+        persistMods();
+        renderModsList();
+    }
+
+    private void persistMods() {
+        String folder = prefs.getString("folder", null);
+        if (folder == null) return;
+        try {
+            ModManager.saveLoadOrder(new File(folder), plugins);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---- Save settings & Launch ----
     private void saveChoices() {
         SharedPreferences.Editor e = prefs.edit();
-        for (Map.Entry<String, Spinner> s : spinners.entrySet()) e.putInt(s.getKey(), s.getValue().getSelectedItemPosition());
-        for (Map.Entry<String, CheckBox> c : checks.entrySet()) e.putBoolean(c.getKey(), c.getValue().isChecked());
+        for (Map.Entry<String, Spinner> s : spinners.entrySet())
+            e.putInt(s.getKey(), s.getValue().getSelectedItemPosition());
+        for (Map.Entry<String, Switch> s : switches.entrySet())
+            e.putBoolean(s.getKey(), s.getValue().isChecked());
         e.apply();
     }
 
-    private int sel(String k) { return spinners.get(k).getSelectedItemPosition(); }
+    private int sel(String k) {
+        Spinner s = spinners.get(k);
+        return s == null ? 0 : Math.max(0, s.getSelectedItemPosition());
+    }
+
+    private boolean chk(String k, boolean def) {
+        Switch s = switches.get(k);
+        return s == null ? def : s.isChecked();
+    }
 
     private void play() {
         if (!hasStorage()) { pendingPlay = true; requestStorage(); return; }
         saveChoices();
         String folder = prefs.getString("folder", null);
-        File save = new File(folder, "port/save");
+        File gameDir = new File(folder);
+        File save = new File(gameDir, "port/save");
         File iniDir = new File(save, "Documents/My Games/Skyrim");
         iniDir.mkdirs();
         try {
-            writePrefs(new File(folder), new File(iniDir, "SkyrimPrefs.ini"));
-            // the native side builds the same mode list from this aspect (see modes())
+            seedSkyrimIniIfMissing(gameDir, new File(iniDir, "Skyrim.ini"));
+            writePrefs(gameDir, new File(iniDir, "SkyrimPrefs.ini"));
+            ModManager.saveLoadOrder(gameDir, plugins);
+
             int[] av = ASPECT_V[sel("aspect")];
-            try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(save, "display.cfg")))) {
-                w.write(av[0] + " " + av[1] + "\n");
-            }
-            try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(save, "touch.cfg")))) {
-                w.write((checks.get("touch").isChecked() ? "1" : "0") + " " + (checks.get("nintendo").isChecked() ? "1" : "0") + "\n");
-            }
+            writeFile(new File(save, "display.cfg"), av[0] + " " + av[1] + "\n");
+            writeFile(new File(save, "touch.cfg"),
+                    (chk("touch", true) ? "1" : "0") + " " + (chk("nintendo", false) ? "1" : "0") + "\n");
+            writeFile(new File(save, "controller.cfg"),
+                    DEADZONE_V[sel("deadzone")] + " "
+                    + (chk("invert_y", false) ? "1" : "0") + " "
+                    + (chk("rumble", true) ? "1" : "0") + " "
+                    + (chk("auto_hide_touch", true) ? "1" : "0") + "\n");
+            writeFile(new File(save, "hud.cfg"), sel("fps_mode") + " " + sel("fps_corner") + "\n");
         } catch (Exception ex) {
-            folderStatus.setText("Could not write the settings: " + ex);
+            folderStatus.setText("Erro ao salvar configurações: " + ex.getMessage());
+            folderStatus.setTextColor(COL_ERR);
+            selectTab(TAB_PLAY, false);
             return;
         }
         Intent i = new Intent(this, SkyrimActivity.class);
@@ -543,14 +1290,30 @@ public class LauncherActivity extends Activity {
         finish();
     }
 
-    /* SkyrimPrefs.ini: keep what is there, start from the chosen preset file
-     * in the game folder, then apply the individual options. */
+    private static void writeFile(File f, String content) throws Exception {
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(f))) {
+            w.write(content);
+        }
+    }
+
+    private static void seedSkyrimIniIfMissing(File game, File out) {
+        if (out.exists() || findCi(out.getParentFile(), "Skyrim.ini") != null) return;
+        File def = findCi(game, "Skyrim_default.ini");
+        if (def == null || !def.isFile()) return;
+        try (FileInputStream in = new FileInputStream(def); FileOutputStream os = new FileOutputStream(out)) {
+            byte[] buf = new byte[16384];
+            for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void writePrefs(File game, File out) throws Exception {
         LinkedHashMap<String, LinkedHashMap<String, String>> ini = new LinkedHashMap<>();
         readIni(out, ini);
         File preset = findCi(game, PRESET_FILES[sel("preset")]);
         if (preset != null) readIni(preset, ini);
-        int[] mode = modes(sel("aspect"))[sel("res")];
+        int[][] m = modes(sel("aspect"));
+        int[] mode = m[Math.min(sel("res"), m.length - 1)];
         put(ini, "Display", "iSize W", Integer.toString(mode[0]));
         put(ini, "Display", "iSize H", Integer.toString(mode[1]));
         put(ini, "Display", "bFull Screen", "1");
@@ -573,14 +1336,16 @@ public class LauncherActivity extends Activity {
         put(ini, "LOD", "fLODFadeOutMultObjects", f);
         put(ini, "LOD", "fLODFadeOutMultItems", f);
         put(ini, "LOD", "fLODFadeOutMultActors", f);
-        put(ini, "Display", "bFXAAEnabled", checks.get("fxaa").isChecked() ? "1" : "0");
-        put(ini, "Display", "iPresentInterval", checks.get("vsync").isChecked() ? "1" : "0");
+        put(ini, "Display", "bFXAAEnabled", chk("fxaa", false) ? "1" : "0");
+        put(ini, "Display", "iPresentInterval", chk("vsync", true) ? "1" : "0");
         put(ini, "MAIN", "bGamepadEnable", "1");
-        put(ini, "Controls", "bGamePadRumble", "1");
+        put(ini, "Controls", "bGamePadRumble", chk("rumble", true) ? "1" : "0");
+        put(ini, "Launcher", "bEnableFileSelection", "1");
         try (Writer wr = new OutputStreamWriter(new FileOutputStream(out))) {
             for (Map.Entry<String, LinkedHashMap<String, String>> s : ini.entrySet()) {
                 wr.write("[" + s.getKey() + "]\r\n");
-                for (Map.Entry<String, String> kv : s.getValue().entrySet()) wr.write(kv.getKey() + "=" + kv.getValue() + "\r\n");
+                for (Map.Entry<String, String> kv : s.getValue().entrySet())
+                    wr.write(kv.getKey() + "=" + kv.getValue() + "\r\n");
                 wr.write("\r\n");
             }
         }

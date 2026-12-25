@@ -500,7 +500,19 @@ int main(int argc, char **argv) {
     { extern void rt_watchdog_start(void); rt_watchdog_start(); }
     /* dxvk writes its pipeline state cache to the working directory; keep the game folder clean */
     if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", g_save_dir, 1);
-    /* 0.2.6: no compile status HUD (as in 0.1.5); DXVK_HUD=portstatus enables it. */
+    /* Optional DXVK full HUD configured by launcher in <save>/hud.cfg ("<mode> <corner>"):
+     * mode 3 enables DXVK's native Vulkan HUD; modes 1-2 use our crisp D3D9 FPS overlay. */
+    if (!getenv("DXVK_HUD")) {
+        char hudp[1100];
+        snprintf(hudp, sizeof hudp, "%s/hud.cfg", g_save_dir);
+        FILE *hf = fopen(hudp, "r");
+        if (hf) {
+            int mode = 0, corner = 0;
+            if (fscanf(hf, "%d %d", &mode, &corner) >= 1 && mode == 3)
+                setenv("DXVK_HUD", "fps,frametimes,memory,devinfo,scale=1.5", 1);
+            fclose(hf);
+        }
+    }
     check_game_dir();
 #ifdef GAME_MARVEL
     { extern void port_restore_defaults(void); port_restore_defaults(); }

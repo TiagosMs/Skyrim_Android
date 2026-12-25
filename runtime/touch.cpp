@@ -12,11 +12,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <strings.h>
+#include <time.h>
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 extern "C" void input_set_virtual(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry,
                                   uint8_t lt, uint8_t rt);
+extern "C" int input_physical_active(void);
+extern "C" void input_notify_touch(void);
+extern "C" void input_set_controller_opts(int deadzone_pct, int invert_y, int rumble_on);
 
 namespace {
 // Layout in units of screen height, anchored to a corner (ax, ay in {0,1}).
@@ -43,6 +48,10 @@ Finger g_fingers[10];
 float g_stick_x, g_stick_y;   // knob offset, -1..1
 bool g_available, g_decided, g_seen, g_was_on;
 bool g_touch_on = true;       // the player's choice, kept in <save>/touch.cfg
+bool g_auto_hide_touch = true; // hide touch controls automatically while a physical gamepad is active
+int g_fps_mode = 0;           // 0=off, 1=FPS, 2=FPS+ms, 3=DXVK full (handled via env in main.c)
+int g_fps_corner = 0;         // 0=top-right, 1=top-left, 2=bottom-right, 3=bottom-left
+float g_fps_val = 0.0f, g_ms_val = 0.0f;
 uint16_t g_buttons;
 float g_aspect = 16.f / 9.f;  // width / height of the screen
 
@@ -74,7 +83,7 @@ bool enabled() {
     M8(G_VSYNC_OPTION) = g_touch_on;
     M32(G_ASPECT_MENU) = ASPECT_FROM_RES;
 #endif
-    bool on = g_touch_on;
+    bool on = g_touch_on && !(g_auto_hide_touch && input_physical_active());
     if (g_was_on && !on) {
         // Switched off in the menu: release everything the overlay was holding.
         for (auto &g : g_fingers) g.used = false;
@@ -172,6 +181,7 @@ extern "C" void touch_handle_event(const SDL_Event *e) {
     x = (x - vx0) / (vx1 - vx0);
     y = (y - vy0) / (vy1 - vy0);
     g_seen = true;
+    if (down) { input_notify_touch(); on = enabled(); }
     Finger *f = nullptr;
     for (auto &g : g_fingers) if (g.used && g.id == id) f = &g;
     if (down && !f) {
@@ -236,11 +246,114 @@ void quad(Vtx *v, float cx, float cy, float rx, float ry, float w, float h, uint
     v[3] = q[2]; v[4] = q[1]; v[5] = q[3];
 }
 void quad(Vtx *v, float cx, float cy, float r, float w, float h, uint32_t color) { quad(v, cx, cy, r, r, w, h, color); }
+
+// Flat solid-color pixel quad for crisp FPS counter badge & 5x7 bitmap digits.
+void rect_px(Vtx *v, int &n, int max_n, float x0, float y0, float x1, float y1, uint32_t color) {
+    if (n >= max_n) return;
+    Vtx *dst = v + 6 * n++;
+    Vtx q[4] = {{x0, y0, 0, 1, color, 0, 0}, {x1, y0, 0, 1, color, 0, 0},
+                {x0, y1, 0, 1, color, 0, 0}, {x1, y1, 0, 1, color, 0, 0}};
+    dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2];
+    dst[3] = q[2]; dst[4] = q[1]; dst[5] = q[3];
+}
+
+// 5x7 pixel glyph rows (bit 4 = leftmost pixel) for FPS/frametime HUD.
+const uint8_t *glyph_5x7(char c) {
+    static const uint8_t g_digits[10][7] = {
+        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+        {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+        {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, // 2
+        {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}, // 3
+        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+        {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
+        {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // 6
+        {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+        {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
+    };
+    static const uint8_t g_F[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};
+    static const uint8_t g_P[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
+    static const uint8_t g_S[7] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};
+    static const uint8_t g_M[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
+    static const uint8_t g_dot[7] = {0x00,0x00,0x00,0x00,0x00,0x06,0x06};
+    if (c >= '0' && c <= '9') return g_digits[c - '0'];
+    if (c == 'F') return g_F;
+    if (c == 'P') return g_P;
+    if (c == 'S') return g_S;
+    if (c == 'M') return g_M;
+    if (c == '.') return g_dot;
+    return nullptr;
+}
+
+void update_fps_stats() {
+    static uint64_t last_ns = 0;
+    static int frames = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (!last_ns) { last_ns = now; return; }
+    frames++;
+    uint64_t dt = now - last_ns;
+    if (dt >= 350000000ull) { // refresh ~3x/sec
+        float sec = (float)dt / 1e9f;
+        g_fps_val = (float)frames / sec;
+        g_ms_val = (sec * 1000.0f) / (float)frames;
+        frames = 0;
+        last_ns = now;
+    }
+}
+
+void draw_fps_overlay(IDirect3DDevice9 *d, float w, float h) {
+    if (g_fps_mode != 1 && g_fps_mode != 2) return;
+    char text[32];
+    if (g_fps_mode == 1) snprintf(text, sizeof text, "%d FPS", (int)(g_fps_val + 0.5f));
+    else snprintf(text, sizeof text, "%d FPS %.1fMS", (int)(g_fps_val + 0.5f), g_ms_val);
+
+    float px = std::max(2.0f, std::floor(h / 240.0f));
+    int len = (int)strlen(text);
+    float tw = (len * 6 - 1) * px;
+    float th = 7 * px;
+    float pad_x = 4 * px, pad_y = 2.5f * px, margin = 5 * px;
+    float bw = tw + 2 * pad_x, bh = th + 2 * pad_y;
+    float bx = (g_fps_corner == 1 || g_fps_corner == 3) ? margin : (w - bw - margin);
+    float by = (g_fps_corner == 2 || g_fps_corner == 3) ? (h - bh - margin) : margin;
+
+    const int MAX_Q = 512;
+    Vtx fv[6 * MAX_Q];
+    int fn = 0;
+    // Dark translucent pill with crisp border
+    rect_px(fv, fn, MAX_Q, bx - 1, by - 1, bx + bw + 1, by + bh + 1, 0x902C313A);
+    rect_px(fv, fn, MAX_Q, bx, by, bx + bw, by + bh, 0xC8101318);
+
+    uint32_t col = g_fps_val >= 45.0f ? 0xFF8CD98A : g_fps_val >= 25.0f ? 0xFFE5C07B : 0xFFE06C75;
+    float cx = bx + pad_x, cy = by + pad_y;
+    for (int i = 0; i < len; i++) {
+        const uint8_t *g = glyph_5x7(text[i]);
+        if (g) {
+            for (int r = 0; r < 7; r++) {
+                uint8_t bits = g[r];
+                for (int c = 0; c < 5; c++) {
+                    if (bits & (1 << (4 - c))) {
+                        float x0 = cx + c * px, y0 = cy + r * px;
+                        rect_px(fv, fn, MAX_Q, x0, y0, x0 + px, y0 + px, col);
+                    }
+                }
+            }
+        }
+        cx += 6 * px;
+    }
+    d->SetTexture(0, nullptr);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * fn, fv, sizeof(Vtx));
+}
 } // namespace
 
 void touch_draw(IDirect3DDevice9 *d) {
-    if (!available()) return;
-    bool on = enabled();
+    bool want_fps = (g_fps_mode == 1 || g_fps_mode == 2);
+    if (want_fps) update_fps_stats();
+    if (!available() && !want_fps) return;
+    bool on = available() && enabled();
     IDirect3DSurface9 *bb = nullptr, *old = nullptr;
     if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
     D3DSURFACE_DESC desc;
@@ -292,35 +405,38 @@ void touch_draw(IDirect3DDevice9 *d) {
 
     Vtx v[6 * (NB + 2 + 11)];
     int n = 0;
-    // keyboard button: a disc with two rows of keys and a space bar
-    {
-        float kx, ky, r = k_kbd.r;
-        button_pos(k_kbd, &kx, &ky);
-        uint32_t a = platform_text_input(-1) ? 0xF0 : 0x90;
-        quad(v + 6 * n++, kx, ky, r, w, h, (k_kbd.color & 0xFFFFFF) | a << 24);
-        for (int row = 0; row < 2; row++)
-            for (int k = 0; k < 4; k++)
-                quad(v + 6 * n++, kx + (k - 1.5f) * r * 0.36f / g_aspect, ky + (row - 1) * r * 0.34f, r * 0.11f,
-                     w, h, 0xFF303030);
-        quad(v + 6 * n++, kx, ky + r * 0.4f, r * 0.5f, r * 0.1f, w, h, 0xFF303030);
+    if (available()) {
+        // keyboard button: a disc with two rows of keys and a space bar (hidden when physical pad active + auto-hide)
+        if (!g_auto_hide_touch || !input_physical_active()) {
+            float kx, ky, r = k_kbd.r;
+            button_pos(k_kbd, &kx, &ky);
+            uint32_t a = platform_text_input(-1) ? 0xF0 : 0x90;
+            quad(v + 6 * n++, kx, ky, r, w, h, (k_kbd.color & 0xFFFFFF) | a << 24);
+            for (int row = 0; row < 2; row++)
+                for (int k = 0; k < 4; k++)
+                    quad(v + 6 * n++, kx + (k - 1.5f) * r * 0.36f / g_aspect, ky + (row - 1) * r * 0.34f, r * 0.11f,
+                         w, h, 0xFF303030);
+            quad(v + 6 * n++, kx, ky + r * 0.4f, r * 0.5f, r * 0.1f, w, h, 0xFF303030);
+        }
+        // the HUD (crosshair included) is on the second screen: a dot instead
+        if (hud_screen_crosshair()) quad(v + 6 * n++, 0.5f, 0.5f, 0.007f, w, h, 0xD0FFFFFF);
+        float sx, sy;
+        stick_pos(&sx, &sy);
+        if (on) {
+            quad(v + 6 * n++, sx, sy, STICK_R, w, h, 0x90FFFFFF);
+            quad(v + 6 * n++, sx + g_stick_x * STICK_R / g_aspect, sy + g_stick_y * STICK_R, STICK_R * 0.45f, w, h,
+                 0xD0FFFFFF);
+        }
+        for (int i = 0; on && i < NB; i++) {
+            float bx, by;
+            button_pos(k_buttons[i], &bx, &by);
+            uint32_t col = k_buttons[i].color;
+            uint32_t a = (g_buttons & k_buttons[i].bit) ? 0xF0 : 0x90;
+            quad(v + 6 * n++, bx, by, k_buttons[i].r, w, h, (col & 0xFFFFFF) | a << 24);
+        }
+        if (n > 0) d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * n, v, sizeof(Vtx));
     }
-    // the HUD (crosshair included) is on the second screen: a dot instead
-    if (hud_screen_crosshair()) quad(v + 6 * n++, 0.5f, 0.5f, 0.007f, w, h, 0xD0FFFFFF);
-    float sx, sy;
-    stick_pos(&sx, &sy);
-    if (on) {
-        quad(v + 6 * n++, sx, sy, STICK_R, w, h, 0x90FFFFFF);
-        quad(v + 6 * n++, sx + g_stick_x * STICK_R / g_aspect, sy + g_stick_y * STICK_R, STICK_R * 0.45f, w, h,
-             0xD0FFFFFF);
-    }
-    for (int i = 0; on && i < NB; i++) {
-        float bx, by;
-        button_pos(k_buttons[i], &bx, &by);
-        uint32_t col = k_buttons[i].color;
-        uint32_t a = (g_buttons & k_buttons[i].bit) ? 0xF0 : 0x90;
-        quad(v + 6 * n++, bx, by, k_buttons[i].r, w, h, (col & 0xFFFFFF) | a << 24);
-    }
-    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * n, v, sizeof(Vtx));
+    if (want_fps) draw_fps_overlay(d, w, h);
     d->EndScene();
     d->SetRenderTarget(0, old);
     if (old) old->Release();
@@ -724,13 +840,30 @@ extern "C" void touch_setup_guest(void) {
     return;
 #endif
 #ifdef GAME_SKYRIM
-    /* No Skyrim menu hooks: the Android launcher writes touch.cfg ("<touch> <nintendo>"). */
+    /* Android launcher writes touch.cfg, controller.cfg, and hud.cfg. */
     if (FILE *f = fopen(cfg_path().c_str(), "r")) {
         int t = 1, n = 0;
         if (fscanf(f, "%d %d", &t, &n) >= 1) { g_touch_on = t != 0; g_nintendo = n != 0; }
         fclose(f);
     }
     input_set_nintendo(g_nintendo);
+    {
+        std::string cp = std::string(g_save_dir) + "/controller.cfg";
+        if (FILE *f = fopen(cp.c_str(), "r")) {
+            int dz = 10, inv = 0, rumb = 1, ah = 1;
+            if (fscanf(f, "%d %d %d %d", &dz, &inv, &rumb, &ah) >= 1) {
+                input_set_controller_opts(dz, inv, rumb);
+                g_auto_hide_touch = ah != 0;
+            }
+            fclose(f);
+        }
+        std::string hp = std::string(g_save_dir) + "/hud.cfg";
+        if (FILE *f = fopen(hp.c_str(), "r")) {
+            int m = 0, c = 0;
+            if (fscanf(f, "%d %d", &m, &c) >= 1) { g_fps_mode = m; g_fps_corner = c; }
+            fclose(f);
+        }
+    }
     return;
 #endif
     if (!available()) return;

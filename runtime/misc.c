@@ -19,7 +19,11 @@ SHIM(RegCloseKey) { RET(0, 1); }
 /* ---- shell ---- */
 SHIM(SHGetFolderPathA) {
     /* (hwnd, csidl, token, flags, path) */
-    snprintf((char *)MEM + ARG(4), 260, "C:\\Users\\Player\\Documents");
+    uint32_t csidl = ARG(1) & 0x00FFu;
+    const char *p = "C:\\Users\\Player\\Documents";
+    if (csidl == 0x001Cu) p = "C:\\Users\\Player\\AppData\\Local";       /* CSIDL_LOCAL_APPDATA (Plugins.txt) */
+    else if (csidl == 0x001Au) p = "C:\\Users\\Player\\AppData\\Roaming"; /* CSIDL_APPDATA */
+    snprintf((char *)MEM + ARG(4), 260, "%s", p);
     RET(0, 5);
 }
 SHIM(SHCreateDirectoryExA) {

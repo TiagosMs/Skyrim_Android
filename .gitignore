@@ -27,3 +27,4 @@ android/local.properties
 tools/__pycache__/
 desktop/build/
 .venv/
+/android/app/jni/ffmpeg/

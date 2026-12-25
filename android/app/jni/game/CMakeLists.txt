@@ -26,3 +26,12 @@ target_compile_definitions(main PRIVATE DXVK_NATIVE GAME_SKYRIM)
 target_compile_options(main PRIVATE -O2 -fno-strict-aliasing -fwrapv -fsigned-char -Wno-everything
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
+
+# Minimal static FFmpeg (wmav1/wmav2/wmapro) for Skyrim xWMA voice & music decoding.
+set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../ffmpeg")
+set(FFMPEG_LIB_DIR "${FFMPEG_ROOT}/lib/${ANDROID_ABI}")
+if(EXISTS "${FFMPEG_LIB_DIR}/libavcodec.a" AND EXISTS "${FFMPEG_LIB_DIR}/libavutil.a")
+  target_compile_definitions(main PRIVATE HAVE_FFMPEG_WMA)
+  target_include_directories(main PRIVATE "${FFMPEG_ROOT}/include")
+  target_link_libraries(main PRIVATE "${FFMPEG_LIB_DIR}/libavcodec.a" "${FFMPEG_LIB_DIR}/libavutil.a")
+endif()

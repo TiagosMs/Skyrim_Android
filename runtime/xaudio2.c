@@ -13,6 +13,11 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef HAVE_FFMPEG_WMA
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/mem.h>
+#endif
 
 #define PASS_FRAMES_MS 10
 #define MAX_VOICES 1024
@@ -21,7 +26,7 @@
 #define MAX_SENDS 8
 
 enum { V_SOURCE, V_SUBMIX, V_MASTER };
-enum { FMT_PCM16, FMT_PCM8, FMT_F32, FMT_PCM24, FMT_PCM32, FMT_ADPCM, FMT_NONE };
+enum { FMT_PCM16, FMT_PCM8, FMT_F32, FMT_PCM24, FMT_PCM32, FMT_ADPCM, FMT_WMA1, FMT_WMA2, FMT_WMAPRO, FMT_NONE };
 
 typedef struct {
     uint32_t flags, bytes, data, play_begin, play_len, loop_begin, loop_len, loop_count, ctx;
@@ -38,9 +43,15 @@ struct Voice {
     uint32_t guest, callback, flags;
     int in_ch, rate, stage;
     /* source format */
-    int fmt, bpf, block_align, spb;
+    int fmt, bpf, block_align, spb, bits;
+    uint32_t avg_bps;
     uint8_t adpcm_coef[64];
     int ncoef;
+#ifdef HAVE_FFMPEG_WMA
+    AVCodecContext *wma_ctx;
+    AVFrame *wma_frame;
+    AVPacket *wma_pkt;
+#endif
     float ratio, max_ratio;
     int running;
     XBuf q[MAX_QUEUE];
@@ -106,16 +117,166 @@ static void adpcm_block(Voice *v, const uint8_t *b, int16_t *out) {
     }
 }
 
+static int16_t f32_to_s16(float x) {
+    if (x >= 1.0f) return 32767;
+    if (x <= -1.0f) return -32768;
+    return (int16_t)(x * 32767.0f);
+}
+
+#ifdef HAVE_FFMPEG_WMA
+static void wma_close(Voice *v) {
+    if (v->wma_pkt) { av_packet_free(&v->wma_pkt); v->wma_pkt = NULL; }
+    if (v->wma_frame) { av_frame_free(&v->wma_frame); v->wma_frame = NULL; }
+    if (v->wma_ctx) { avcodec_free_context(&v->wma_ctx); v->wma_ctx = NULL; }
+}
+
+static int wma_open(Voice *v, uint32_t extra_addr, uint16_t extra_size) {
+    wma_close(v);
+    enum AVCodecID cid = v->fmt == FMT_WMAPRO ? AV_CODEC_ID_WMAPRO
+                       : v->fmt == FMT_WMA1   ? AV_CODEC_ID_WMAV1
+                                              : AV_CODEC_ID_WMAV2;
+    const AVCodec *codec = avcodec_find_decoder(cid);
+    if (!codec) { LOG("xaudio2: FFmpeg decoder not found for codec id %d", cid); return 0; }
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) return 0;
+    ctx->sample_rate = v->rate;
+    av_channel_layout_default(&ctx->ch_layout, v->in_ch);
+    ctx->block_align = v->block_align;
+    ctx->bits_per_coded_sample = v->bits ? v->bits : 16;
+    int64_t br = (int64_t)v->avg_bps * 8;
+    /* Normalize fake xWMA bitrates just like FFmpeg's libavformat/xwma.c */
+    if (cid == AV_CODEC_ID_WMAV2) {
+        if (v->in_ch == 1) {
+            if ((v->rate == 22050 || v->rate == 32000) && (br == 48000 || br == 192000)) br = 20000;
+            else if (v->rate == 44100 && (br == 96000 || br == 192000)) br = 48000;
+        } else if (v->in_ch == 2) {
+            if (v->rate == 22050 && (br == 48000 || br == 192000)) br = 32000;
+            else if (v->rate == 32000 && br == 192000) br = 48000;
+        }
+    }
+    ctx->bit_rate = br;
+    if (extra_size > 0 && extra_addr >= 0x10000) {
+        ctx->extradata = av_mallocz((size_t)extra_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ctx->extradata) {
+            memcpy(ctx->extradata, MEM + extra_addr, extra_size);
+            ctx->extradata_size = extra_size;
+        }
+    } else if (cid == AV_CODEC_ID_WMAPRO) {
+        ctx->extradata = av_mallocz(18 + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ctx->extradata) {
+            ctx->extradata[0] = (uint8_t)ctx->bits_per_coded_sample;
+            ctx->extradata[14] = 224;
+            ctx->extradata_size = 18;
+        }
+    } else if (cid == AV_CODEC_ID_WMAV2) {
+        ctx->extradata = av_mallocz(6 + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ctx->extradata) {
+            ctx->extradata[4] = 31;  /* standard xWMA WMAv2 flags2 = 0x001F */
+            ctx->extradata_size = 6;
+        }
+    } else {
+        ctx->extradata = av_mallocz(4 + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ctx->extradata) {
+            ctx->extradata[2] = 31;
+            ctx->extradata_size = 4;
+        }
+    }
+    int r = avcodec_open2(ctx, codec, NULL);
+    if (r < 0) {
+        LOG("xaudio2: avcodec_open2 failed (%d) for WMA fmt %d (%d ch, %d Hz, br %lld, ba %d)",
+            r, v->fmt, v->in_ch, v->rate, (long long)br, v->block_align);
+        avcodec_free_context(&ctx);
+        return 0;
+    }
+    v->wma_ctx = ctx;
+    v->wma_frame = av_frame_alloc();
+    v->wma_pkt = av_packet_alloc();
+    return v->wma_frame && v->wma_pkt;
+}
+
+static void wma_decode_buffer(Voice *v, XBuf *x) {
+    if (!v->wma_ctx || !v->wma_frame || !v->wma_pkt || !x->bytes) { x->nframes = 0; return; }
+    uint32_t step = v->block_align ? (uint32_t)v->block_align : x->bytes;
+    int ch = v->in_ch;
+    uint32_t cap = 4096, total = 0;
+    int16_t *pcm = malloc(sizeof(int16_t) * (size_t)cap * (size_t)ch + 2);
+    if (!pcm) { x->nframes = 0; return; }
+
+    for (uint32_t off = 0; off < x->bytes; off += step) {
+        uint32_t sz = x->bytes - off;
+        if (sz > step) sz = step;
+        av_packet_unref(v->wma_pkt);
+        if (av_new_packet(v->wma_pkt, (int)sz) < 0) break;
+        memcpy(v->wma_pkt->data, MEM + x->data + off, sz);
+        if (avcodec_send_packet(v->wma_ctx, v->wma_pkt) < 0) continue;
+        while (avcodec_receive_frame(v->wma_ctx, v->wma_frame) == 0) {
+            int nf = v->wma_frame->nb_samples;
+            int fch = v->wma_frame->ch_layout.nb_channels;
+            if (nf <= 0 || fch <= 0) continue;
+            if (total + (uint32_t)nf > cap) {
+                while (total + (uint32_t)nf > cap) cap *= 2;
+                int16_t *np = realloc(pcm, sizeof(int16_t) * (size_t)cap * (size_t)ch + 2);
+                if (!np) { free(pcm); x->nframes = 0; return; }
+                pcm = np;
+            }
+            int16_t *dst = pcm + (size_t)total * (size_t)ch;
+            int fmt = v->wma_frame->format;
+            if (fmt == AV_SAMPLE_FMT_FLTP) {
+                for (int i = 0; i < nf; i++)
+                    for (int c = 0; c < ch; c++) {
+                        int sc = c < fch ? c : fch - 1;
+                        dst[i * ch + c] = f32_to_s16(((const float *)v->wma_frame->extended_data[sc])[i]);
+                    }
+            } else if (fmt == AV_SAMPLE_FMT_FLT) {
+                const float *src = (const float *)v->wma_frame->data[0];
+                for (int i = 0; i < nf; i++)
+                    for (int c = 0; c < ch; c++) {
+                        int sc = c < fch ? c : fch - 1;
+                        dst[i * ch + c] = f32_to_s16(src[i * fch + sc]);
+                    }
+            } else if (fmt == AV_SAMPLE_FMT_S16P) {
+                for (int i = 0; i < nf; i++)
+                    for (int c = 0; c < ch; c++) {
+                        int sc = c < fch ? c : fch - 1;
+                        dst[i * ch + c] = ((const int16_t *)v->wma_frame->extended_data[sc])[i];
+                    }
+            } else if (fmt == AV_SAMPLE_FMT_S16) {
+                const int16_t *src = (const int16_t *)v->wma_frame->data[0];
+                for (int i = 0; i < nf; i++)
+                    for (int c = 0; c < ch; c++) {
+                        int sc = c < fch ? c : fch - 1;
+                        dst[i * ch + c] = src[i * fch + sc];
+                    }
+            } else {
+                memset(dst, 0, sizeof(int16_t) * (size_t)nf * (size_t)ch);
+            }
+            total += (uint32_t)nf;
+        }
+    }
+    if (x->flags & 0x40) avcodec_flush_buffers(v->wma_ctx);  /* XAUDIO2_END_OF_STREAM */
+    x->decoded = pcm;
+    x->nframes = total;
+}
+#endif
+
 static void set_format(Voice *v, uint32_t wf) {
-    uint16_t tag = M16(wf);
+    uint16_t raw_tag = M16(wf);
+    uint16_t tag = raw_tag;
     int bits = M16(wf + 14);
+    uint16_t cb_size = M16(wf + 16);
+    v->bits = bits;
     v->in_ch = M16(wf + 2);
     if (v->in_ch < 1) v->in_ch = 1;
     if (v->in_ch > MAX_CH) v->in_ch = MAX_CH;
     v->rate = (int)M32(wf + 4);
+    v->avg_bps = M32(wf + 8);
     v->block_align = M16(wf + 12);
-    if (tag == 0xFFFE) {  /* WAVE_FORMAT_EXTENSIBLE: the subformat's first word is the tag */
+    uint32_t extra_addr = wf + 18;
+    uint16_t extra_size = cb_size;
+    if (raw_tag == 0xFFFE) {  /* WAVE_FORMAT_EXTENSIBLE: subformat's first word is the tag */
         tag = M16(wf + 24);
+        extra_addr = wf + 40;
+        extra_size = cb_size > 22 ? (uint16_t)(cb_size - 22) : 0;
     }
     v->fmt = FMT_NONE;
     if (tag == 1) v->fmt = bits == 8 ? FMT_PCM8 : bits == 24 ? FMT_PCM24 : bits == 32 ? FMT_PCM32 : FMT_PCM16;
@@ -127,12 +288,25 @@ static void set_format(Voice *v, uint32_t wf) {
         if (v->ncoef > 16) v->ncoef = 16;
         memcpy(v->adpcm_coef, MEM + wf + 22, (size_t)v->ncoef * 4);
     }
+#ifdef HAVE_FFMPEG_WMA
+    else if (tag == 0x0160 || tag == 0x0161 || tag == 0x0162) {
+        v->fmt = tag == 0x0162 ? FMT_WMAPRO : tag == 0x0160 ? FMT_WMA1 : FMT_WMA2;
+        if (!wma_open(v, extra_addr, extra_size)) v->fmt = FMT_NONE;
+        else {
+            static unsigned s_wma_voices;
+            if (++s_wma_voices <= 5 || s_wma_voices % 100 == 0)
+                LOG("xaudio2: opened xWMA decoder tag %04x (%d ch, %d Hz, ba %d, bps %u) [%u]",
+                    tag, v->in_ch, v->rate, v->block_align, v->avg_bps, s_wma_voices);
+        }
+    }
+#endif
     if (v->fmt == FMT_NONE) {
         static unsigned s_silent;
         if (++s_silent % 100 == 1)
             LOG("xaudio2: unsupported source format tag %04x (%d ch, %d Hz) plays silent (%u so far)", tag, v->in_ch, v->rate, s_silent);
     }
-    v->bpf = v->fmt == FMT_ADPCM ? 2 * v->in_ch : v->block_align ? v->block_align : v->in_ch * bits / 8;
+    int is_decoded_s16 = (v->fmt == FMT_ADPCM || v->fmt == FMT_WMA1 || v->fmt == FMT_WMA2 || v->fmt == FMT_WMAPRO);
+    v->bpf = is_decoded_s16 ? 2 * v->in_ch : v->block_align ? v->block_align : v->in_ch * bits / 8;
 }
 
 static void read_frame(Voice *v, XBuf *b, uint32_t f, float *out) {
@@ -274,7 +448,11 @@ static void engine_pass(CPU *c, int frames, float *out) {
         uint64_t need = (uint64_t)(frames * v->ratio * (float)v->rate / (float)g_rate) + 2, have = 0;
         for (int k = 0; k < v->qn; k++) { XBuf *b = &v->q[(v->qhead + k) % MAX_QUEUE]; have += b->end - b->pos; }
         cbs[ncb] = v->callback;
-        req[ncb++] = have >= need ? 0 : (uint32_t)((need - have) * (uint64_t)(v->fmt == FMT_ADPCM ? v->block_align / (v->spb ? v->spb : 1) + 1 : v->bpf));
+        if (have >= need) req[ncb++] = 0;
+        else if (v->fmt == FMT_WMA1 || v->fmt == FMT_WMA2 || v->fmt == FMT_WMAPRO)
+            req[ncb++] = v->block_align ? (uint32_t)v->block_align : (uint32_t)v->bpf;
+        else
+            req[ncb++] = (uint32_t)((need - have) * (uint64_t)(v->fmt == FMT_ADPCM ? v->block_align / (v->spb ? v->spb : 1) + 1 : v->bpf));
     }
     pthread_mutex_unlock(&g_lock);
     for (int i = 0; i < ncb; i++) {
@@ -338,6 +516,9 @@ static void engine_pass(CPU *c, int frames, float *out) {
         Voice *v = g_voices[i];
         if (!v || !v->dead) continue;
         for (int k = 0; k < v->qn; k++) free(v->q[(v->qhead + k) % MAX_QUEUE].decoded);
+#ifdef HAVE_FFMPEG_WMA
+        wma_close(v);
+#endif
         free(v->acc);
         free(v);
         g_voices[i] = NULL;
@@ -531,7 +712,12 @@ SHIM(xv_DestroyVoice) {
     if (!g_running) {  /* no engine pass will free it */
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < MAX_VOICES; i++)
-            if (g_voices[i] == v) { free(v->acc); free(v); g_voices[i] = NULL; }
+            if (g_voices[i] == v) {
+#ifdef HAVE_FFMPEG_WMA
+                wma_close(v);
+#endif
+                free(v->acc); free(v); g_voices[i] = NULL;
+            }
         pthread_mutex_unlock(&g_lock);
     }
     RET(0, 1);
@@ -560,6 +746,10 @@ SHIM(xs_SubmitSourceBuffer) {
         x->decoded = malloc(sizeof(int16_t) * (size_t)x->nframes * (size_t)v->in_ch + 2);
         for (uint32_t i = 0; i < nb; i++)
             adpcm_block(v, MEM + x->data + i * (uint32_t)v->block_align, x->decoded + (size_t)i * (size_t)v->spb * (size_t)v->in_ch);
+#ifdef HAVE_FFMPEG_WMA
+    } else if (v->fmt == FMT_WMA1 || v->fmt == FMT_WMA2 || v->fmt == FMT_WMAPRO) {
+        wma_decode_buffer(v, x);
+#endif
     } else if (v->fmt == FMT_NONE) {
         x->nframes = 0;
     } else {
@@ -589,10 +779,21 @@ SHIM(xs_FlushSourceBuffers) {
         for (int k = 0; k < v->qn; k++) free(v->q[(v->qhead + k) % MAX_QUEUE].decoded);
         v->qn = 0;
     }
+#ifdef HAVE_FFMPEG_WMA
+    if (v->wma_ctx) avcodec_flush_buffers(v->wma_ctx);
+#endif
     pthread_mutex_unlock(&g_lock);
     RET(0, 1);
 }
-SHIM(xs_Discontinuity) { RET(0, 1); }
+SHIM(xs_Discontinuity) {
+#ifdef HAVE_FFMPEG_WMA
+    Voice *v = V;
+    pthread_mutex_lock(&g_lock);
+    if (v->wma_ctx) avcodec_flush_buffers(v->wma_ctx);
+    pthread_mutex_unlock(&g_lock);
+#endif
+    RET(0, 1);
+}
 SHIM(xs_ExitLoop) {
     Voice *v = V;
     pthread_mutex_lock(&g_lock);
