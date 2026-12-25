@@ -2,6 +2,9 @@
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <SDL2/SDL_syswm.h>
+#endif
 
 #include <wsi/native_wsi.h>
 
@@ -29,21 +32,32 @@ namespace dxvk::wsi {
     const Rc<vk::InstanceFn>& vki,
           VkSurfaceKHR*       pSurface) {
 #ifdef __ANDROID__
+    void* nativeWin = nullptr;
     NativeSurface ns;
     if (nativeSurface(hWindow, &ns)) {
-      auto create = reinterpret_cast<PFN_CreateAndroidSurface>(
-        vki->sym("vkCreateAndroidSurfaceKHR"));
-      if (!create)
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
-      AndroidSurfaceCreateInfo info = { VkStructureType(1000008000), nullptr, 0, ns.window };
-      return create(vki->instance(), &info, nullptr, pSurface);
+      nativeWin = ns.window;
+    } else {
+      SDL_Window* window = fromHwnd(hWindow);
+      SDL_SysWMinfo wmInfo;
+      SDL_VERSION(&wmInfo.version);
+      if (window && SDL_GetWindowWMInfo(window, &wmInfo))
+        nativeWin = wmInfo.info.android.window;
     }
-#endif
+    if (!nativeWin)
+      return VK_ERROR_SURFACE_LOST_KHR;
+    auto create = reinterpret_cast<PFN_CreateAndroidSurface>(
+      vki->sym("vkCreateAndroidSurfaceKHR"));
+    if (!create)
+      return VK_ERROR_EXTENSION_NOT_PRESENT;
+    AndroidSurfaceCreateInfo info = { VkStructureType(1000008000), nullptr, 0, nativeWin };
+    return create(vki->instance(), &info, nullptr, pSurface);
+#else
     SDL_Window* window = fromHwnd(hWindow);
 
     return SDL_Vulkan_CreateSurface(window, vki->instance(), pSurface)
          ? VK_SUCCESS
          : VK_ERROR_OUT_OF_HOST_MEMORY;
+#endif
   }
 
 }

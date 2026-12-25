@@ -1,11 +1,39 @@
 #include "vulkan_loader.h"
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
 
 namespace dxvk::vk {
 
-  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;
+#ifdef __ANDROID__
+  static PFN_vkGetInstanceProcAddr g_customGetInstanceProcAddr = nullptr;
+
+  static PFN_vkGetInstanceProcAddr getInstanceProcAddrFn() {
+    if (!g_customGetInstanceProcAddr) {
+      static PFN_vkGetInstanceProcAddr s_sysGetInstanceProcAddr = nullptr;
+      if (!s_sysGetInstanceProcAddr) {
+        void* lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (lib)
+          s_sysGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            dlsym(lib, "vkGetInstanceProcAddr"));
+      }
+      return s_sysGetInstanceProcAddr;
+    }
+    return g_customGetInstanceProcAddr;
+  }
+
+  extern "C" void dxvk_set_vulkan_loader(PFN_vkGetInstanceProcAddr fn) {
+    g_customGetInstanceProcAddr = fn;
+  }
+#else
+  static PFN_vkGetInstanceProcAddr getInstanceProcAddrFn() {
+    return vkGetInstanceProcAddr;
+  }
+#endif
 
   PFN_vkVoidFunction LibraryLoader::sym(const char* name) const {
-    return dxvk::vk::GetInstanceProcAddr(nullptr, name);
+    auto fn = getInstanceProcAddrFn();
+    return fn ? fn(nullptr, name) : nullptr;
   }
   
   
@@ -14,13 +42,14 @@ namespace dxvk::vk {
   
   
   PFN_vkVoidFunction InstanceLoader::sym(const char* name) const {
-    return dxvk::vk::GetInstanceProcAddr(m_instance, name);
+    auto fn = getInstanceProcAddrFn();
+    return fn ? fn(m_instance, name) : nullptr;
   }
   
   
   DeviceLoader::DeviceLoader(bool owned, VkInstance instance, VkDevice device)
   : m_getDeviceProcAddr(reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-      dxvk::vk::GetInstanceProcAddr(instance, "vkGetDeviceProcAddr"))),
+      getInstanceProcAddrFn() ? getInstanceProcAddrFn()(instance, "vkGetDeviceProcAddr") : nullptr)),
     m_device(device), m_owned(owned) { }
   
   

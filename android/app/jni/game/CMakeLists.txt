@@ -25,7 +25,7 @@ target_include_directories(main PRIVATE ${PORT}/runtime ${PORT}/gen ../sdlinc
 target_compile_definitions(main PRIVATE DXVK_NATIVE GAME_SKYRIM)
 target_compile_options(main PRIVATE -O2 -fno-strict-aliasing -fwrapv -fsigned-char -Wno-everything
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
-target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
+target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m $<$<BOOL:${ANDROID}>:adrenotools> $<$<BOOL:${ANDROID}>:dl> $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
 
 # Minimal static FFmpeg (wmav1/wmav2/wmapro) for Skyrim xWMA voice & music decoding.
 set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../ffmpeg")

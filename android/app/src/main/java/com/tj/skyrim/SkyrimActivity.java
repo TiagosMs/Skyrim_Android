@@ -4,6 +4,7 @@ import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.app.Presentation;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -36,6 +37,10 @@ public class SkyrimActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         saveLastExit();
+        SharedPreferences prefs = getSharedPreferences("skyrim", MODE_PRIVATE);
+        DriverManager.applyDriverEnv(this,
+                prefs.getString("vulkan_driver", ""),
+                prefs.getBoolean("gpu_turbo", false));
         super.onCreate(savedInstanceState);
         if (BuildConfig.DUAL) startHudScreen();
     }

@@ -63,7 +63,8 @@ import java.util.Map;
  * PE32 DRM-free copy support, TES4 mod manager & .zip importer, FPS HUD
  * settings, and live controller diagnostics. */
 public class LauncherActivity extends Activity implements InputManager.InputDeviceListener {
-    private static final int REQ_FOLDER = 1, REQ_PERM = 2, REQ_MOD = 3, REQ_MOD_FOLDER = 4;
+    private static final int REQ_FOLDER = 1, REQ_PERM = 2, REQ_MOD = 3, REQ_MOD_FOLDER = 4,
+            REQ_DRIVER_IMPORT = 5, REQ_DRIVER_EXPORT = 6;
 
     // Nordic Obsidian & Parchment Gold palette (all text >= 4.5:1 contrast)
     private static final int COL_BG = Color.rgb(17, 19, 23);          // #111317
@@ -126,6 +127,11 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
 
     private Button playButton;
     private TextView folderText, folderStatus, summaryText, diagText;
+    private Spinner driverSpinner;
+    private TextView driverGpuText, driverMetaText, driverAlertText;
+    private Button importDriverBtn, exportDriverBtn, deleteDriverBtn;
+    private List<DriverManager.DriverInfo> drivers = new ArrayList<>();
+    private boolean updatingDriverSpinner, busyDriver;
     private TextView modsSummaryText, modsAlertText;
     private LinearLayout modPackagesContainer, modsListContainer;
     private Button importModBtn, importModFolderBtn, disableHighResBtn;
@@ -640,6 +646,102 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addSwitchRow(displayPanel, "vsync", "Sincronização vertical (VSync)", "Evita cortes na imagem", true);
         addSwitchRow(displayPanel, "fxaa", "FXAA", "Suavização leve pós-processada", false);
 
+        LinearLayout driverPanel = makePanel(root, "Driver Vulkan (Adreno / Turnip)");
+        driverGpuText = makeText("GPU: Driver do sistema (inicie o jogo uma vez para detectar)", 13, COL_TEXT, true);
+        driverPanel.addView(driverGpuText);
+
+        LinearLayout drvRow = new LinearLayout(this);
+        drvRow.setOrientation(LinearLayout.HORIZONTAL);
+        drvRow.setGravity(Gravity.CENTER_VERTICAL);
+        drvRow.setPadding(0, dp(8), 0, dp(4));
+        TextView drvLbl = makeText("Driver ativo", 14, COL_TEXT, false);
+        drvRow.addView(drvLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        driverSpinner = new Spinner(this);
+        driverSpinner.setFocusable(true);
+        driverSpinner.setMinimumHeight(dp(44));
+        driverSpinner.setBackground(interactiveBg(COL_SURFACE_HI, Color.rgb(48, 56, 70), 8, true));
+        driverSpinner.setPadding(dp(10), dp(4), dp(10), dp(4));
+        driverSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (updatingDriverSpinner) return;
+                String chosenId = (pos > 0 && pos - 1 < drivers.size()) ? drivers.get(pos - 1).id : "";
+                prefs.edit().putString("vulkan_driver", chosenId).apply();
+                updateDriverSelectionDetails();
+                refreshSummary();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+        });
+        drvRow.addView(driverSpinner, new LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT));
+        driverPanel.addView(drvRow);
+
+        driverMetaText = makeText("Usa o driver Vulkan padrão do Android. Importe um pacote Turnip (.zip) para Snapdragon.",
+                11, COL_SUBTEXT, false);
+        driverMetaText.setPadding(0, dp(2), 0, dp(6));
+        driverPanel.addView(driverMetaText);
+
+        driverAlertText = makeText("", 12, COL_OK, false);
+        driverAlertText.setPadding(0, dp(2), 0, dp(6));
+        driverAlertText.setVisibility(View.GONE);
+        driverPanel.addView(driverAlertText);
+
+        LinearLayout drvActions = new LinearLayout(this);
+        drvActions.setOrientation(LinearLayout.HORIZONTAL);
+        drvActions.setPadding(0, dp(4), 0, dp(8));
+
+        importDriverBtn = makeActionButton("Importar Turnip (.zip/.so)", true);
+        importDriverBtn.setOnClickListener(v -> {
+            if (busyDriver) return;
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_DRIVER_IMPORT);
+        });
+        LinearLayout.LayoutParams dlp1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp1.rightMargin = dp(8);
+        drvActions.addView(importDriverBtn, dlp1);
+
+        exportDriverBtn = makeActionButton("Exportar (.zip)", false);
+        exportDriverBtn.setOnClickListener(v -> {
+            DriverManager.DriverInfo cur = selectedDriver();
+            if (busyDriver || cur == null) return;
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/zip");
+            i.putExtra(Intent.EXTRA_TITLE, cur.id + ".zip");
+            startActivityForResult(i, REQ_DRIVER_EXPORT);
+        });
+        LinearLayout.LayoutParams dlp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp2.rightMargin = dp(8);
+        drvActions.addView(exportDriverBtn, dlp2);
+
+        deleteDriverBtn = makeActionButton("Remover", false);
+        deleteDriverBtn.setTextColor(COL_ERR);
+        deleteDriverBtn.setOnClickListener(v -> {
+            DriverManager.DriverInfo cur = selectedDriver();
+            if (busyDriver || cur == null) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Remover driver")
+                    .setMessage("Remover '" + cur.name + "' do port?")
+                    .setNegativeButton("Cancelar", null)
+                    .setPositiveButton("Remover", (d, w) -> {
+                        DriverManager.deleteDriver(this, cur.id);
+                        prefs.edit().putString("vulkan_driver", "").apply();
+                        driverAlertText.setText("Driver removido: " + cur.name);
+                        driverAlertText.setTextColor(COL_SUBTEXT);
+                        driverAlertText.setVisibility(View.VISIBLE);
+                        refreshDrivers();
+                        refreshSummary();
+                    }).show();
+        });
+        drvActions.addView(deleteDriverBtn);
+        driverPanel.addView(drvActions);
+
+        addSwitchRow(driverPanel, "gpu_turbo", "Modo Turbo GPU (Adreno)",
+                "Força clocks máximos da GPU (KGSL) no Snapdragon para menor oscilação", false);
+
         LinearLayout hudPanel = makePanel(root, "Contador de FPS");
         addSpinnerRow(hudPanel, "fps_mode", "Exibição na tela", FPS_MODES, 1);
         addSpinnerRow(hudPanel, "fps_corner", "Posição do contador", FPS_CORNERS, 0);
@@ -955,6 +1057,42 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                     runOnUiThread(() -> setImportingState(false, "Falha ao importar mod: " + ex.getMessage(), COL_ERR));
                 }
             });
+        } else if (req == REQ_DRIVER_IMPORT) {
+            final Uri uri = data.getData();
+            if (uri == null) return;
+            setDriverBusy(true, "Importando e validando driver Vulkan...", COL_GOLD_HI);
+            new Thread(() -> {
+                try {
+                    final DriverManager.DriverInfo info = DriverManager.importDriverUri(
+                            LauncherActivity.this, getContentResolver(), uri);
+                    runOnUiThread(() -> {
+                        prefs.edit().putString("vulkan_driver", info.id).apply();
+                        setDriverBusy(false, "Driver instalado e selecionado: " + info.dropdownLabel(), COL_OK);
+                        refreshDrivers();
+                        refreshSummary();
+                    });
+                } catch (final Throwable t) {
+                    runOnUiThread(() -> setDriverBusy(false,
+                            "Erro ao importar driver: " + (t.getMessage() != null ? t.getMessage() : t.toString()),
+                            COL_ERR));
+                }
+            }, "driver-import").start();
+        } else if (req == REQ_DRIVER_EXPORT) {
+            final Uri destUri = data.getData();
+            final DriverManager.DriverInfo cur = selectedDriver();
+            if (destUri == null || cur == null) return;
+            setDriverBusy(true, "Exportando " + cur.name + "...", COL_GOLD_HI);
+            new Thread(() -> {
+                try {
+                    final int count = DriverManager.exportDriverToUri(getContentResolver(), cur, destUri);
+                    runOnUiThread(() -> setDriverBusy(false,
+                            "Driver exportado (" + count + " arquivo(s)): " + cur.name, COL_OK));
+                } catch (final Throwable t) {
+                    runOnUiThread(() -> setDriverBusy(false,
+                            "Erro ao exportar driver: " + (t.getMessage() != null ? t.getMessage() : t.toString()),
+                            COL_ERR));
+                }
+            }, "driver-export").start();
         } else if (req == REQ_MOD_FOLDER) {
             if (data.getData() == null) return;
             final String folder = prefs.getString("folder", null);
@@ -1151,8 +1289,107 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             }
             renderModsList();
         }
+        refreshDrivers();
         refreshControllers();
         refreshSummary();
+    }
+
+    private DriverManager.DriverInfo selectedDriver() {
+        String id = prefs.getString("vulkan_driver", "");
+        if (id == null || id.isEmpty()) return null;
+        for (DriverManager.DriverInfo d : drivers) {
+            if (d.id.equals(id)) return d;
+        }
+        return null;
+    }
+
+    private void setDriverBusy(boolean active, String msg, int col) {
+        busyDriver = active;
+        if (importDriverBtn != null) importDriverBtn.setEnabled(!active);
+        if (exportDriverBtn != null) exportDriverBtn.setEnabled(!active && selectedDriver() != null);
+        if (deleteDriverBtn != null) deleteDriverBtn.setEnabled(!active && selectedDriver() != null);
+        if (driverSpinner != null) driverSpinner.setEnabled(!active);
+        if (msg != null && driverAlertText != null) {
+            driverAlertText.setText(msg);
+            driverAlertText.setTextColor(col);
+            driverAlertText.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void refreshDrivers() {
+        if (driverSpinner == null) return;
+        drivers = DriverManager.listDrivers(this);
+        String savedId = prefs.getString("vulkan_driver", "");
+        List<String> labels = new ArrayList<>();
+        labels.add("Driver do sistema (Padrão)");
+        int selIdx = 0;
+        for (int i = 0; i < drivers.size(); i++) {
+            DriverManager.DriverInfo d = drivers.get(i);
+            labels.add(d.dropdownLabel());
+            if (d.id.equals(savedId)) selIdx = i + 1;
+        }
+        if (selIdx == 0 && !savedId.isEmpty()) {
+            prefs.edit().putString("vulkan_driver", "").apply();
+        }
+        updatingDriverSpinner = true;
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, labels) {
+            @Override public View getView(int p, View cv, ViewGroup pr) {
+                TextView tv = (TextView) super.getView(p, cv, pr);
+                tv.setTextColor(COL_TEXT);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                tv.setSingleLine(true);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
+                return tv;
+            }
+            @Override public View getDropDownView(int p, View cv, ViewGroup pr) {
+                TextView tv = (TextView) super.getDropDownView(p, cv, pr);
+                tv.setTextColor(COL_TEXT);
+                tv.setBackgroundColor(COL_SURFACE_HI);
+                tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+                return tv;
+            }
+        };
+        driverSpinner.setAdapter(adapter);
+        driverSpinner.setSelection(selIdx);
+        updatingDriverSpinner = false;
+
+        String folder = prefs.getString("folder", null);
+        DriverManager.GpuStatus st = folder != null
+                ? DriverManager.readLastGpuStatus(new File(folder))
+                : new DriverManager.GpuStatus("", "");
+        if (st.detail.isEmpty()) {
+            driverGpuText.setText("GPU detectada: inicie o jogo uma vez para identificar");
+            driverGpuText.setTextColor(COL_SUBTEXT);
+        } else if (st.mode.equals("custom")) {
+            driverGpuText.setText("GPU ativa (Custom): " + st.detail);
+            driverGpuText.setTextColor(COL_OK);
+        } else if (st.mode.equals("fallback")) {
+            driverGpuText.setText("GPU (Fallback): " + st.detail);
+            driverGpuText.setTextColor(COL_WARN);
+        } else {
+            driverGpuText.setText("GPU ativa (Sistema): " + st.detail);
+            driverGpuText.setTextColor(COL_TEXT);
+        }
+        updateDriverSelectionDetails();
+    }
+
+    private void updateDriverSelectionDetails() {
+        DriverManager.DriverInfo cur = selectedDriver();
+        if (cur == null) {
+            driverMetaText.setText("Usando driver Vulkan padrão do Android. Importe um pacote AdrenoTools/Turnip (.zip) para maior eficiência no Snapdragon.");
+            driverMetaText.setTextColor(COL_SUBTEXT);
+            if (exportDriverBtn != null) exportDriverBtn.setEnabled(false);
+            if (deleteDriverBtn != null) deleteDriverBtn.setEnabled(false);
+        } else {
+            String detail = cur.detailLine();
+            if (!cur.description.isEmpty()) detail += "\n" + cur.description;
+            driverMetaText.setText(detail);
+            boolean apiWarn = cur.minApi > 0 && Build.VERSION.SDK_INT < cur.minApi;
+            driverMetaText.setTextColor(apiWarn ? COL_WARN : COL_OK);
+            if (exportDriverBtn != null) exportDriverBtn.setEnabled(!busyDriver);
+            if (deleteDriverBtn != null) deleteDriverBtn.setEnabled(!busyDriver);
+        }
     }
 
     private void refreshSummary() {
@@ -1164,11 +1401,16 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         int[] mode = m[Math.min(sel("res"), m.length - 1)];
         List<String> pads = listGamepads();
         String padDesc = pads.isEmpty() ? "Touch / Nenhum controle conectado" : String.join(", ", pads);
+        DriverManager.DriverInfo drv = selectedDriver();
+        String drvDesc = drv == null ? "Sistema (Padrão)" : drv.dropdownLabel();
+        if (chk("gpu_turbo", false)) drvDesc += " + Turbo";
         summaryText.setText(String.format(Locale.US,
                 "Resolução: %dx%d (%s)  ·  Predefinição: %s\n"
+                + "Driver Vulkan: %s\n"
                 + "FPS: %s  ·  Limite: %s  ·  Mods: %d/%d  ·  Plugins: %d/%d\n"
                 + "Controle: %s",
                 mode[0], mode[1], ASPECTS[sel("aspect")], PRESETS[sel("preset")],
+                drvDesc,
                 FPS_MODES[sel("fps_mode")], FPS_LIMITS[sel("fps_limit")],
                 activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));
         diagText.setText(folderReady
