@@ -33,6 +33,9 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28"
+                if (project.hasProperty('lbGenJobs')) {
+                    arguments "-DLB_GEN_JOBS=${project.property('lbGenJobs')}"
+                }
                 abiFilters 'arm64-v8a'
             }
         }
