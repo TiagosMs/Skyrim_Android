@@ -146,6 +146,14 @@ void update() {
 extern "C" int hud_screen_crosshair(void);
 extern "C" void bridge_view_rect(float *x0, float *y0, float *x1, float *y1);
 extern "C" int platform_text_input(int toggle);
+extern "C" void input_set_combos(int on);
+
+extern "C" void touch_cycle_fps_mode(void) {
+    /* Cycle in-game D3D9 HUD cleanly: 0 (Off) -> 1 (FPS) -> 2 (FPS + ms) -> 0 */
+    if (g_fps_mode >= 2) g_fps_mode = 0;
+    else g_fps_mode++;
+    LOG("hud: cycled FPS overlay mode -> %d", g_fps_mode);
+}
 
 extern "C" void touch_handle_event(const SDL_Event *e) {
     if (!available()) return;
@@ -961,10 +969,12 @@ extern "C" void touch_setup_guest(void) {
     {
         std::string cp = std::string(g_save_dir) + "/controller.cfg";
         if (FILE *f = fopen(cp.c_str(), "r")) {
-            int dz = 10, inv = 0, rumb = 1, ah = 1;
-            if (fscanf(f, "%d %d %d %d", &dz, &inv, &rumb, &ah) >= 1) {
+            int dz = 10, inv = 0, rumb = 1, ah = 1, combos = 1;
+            int got = fscanf(f, "%d %d %d %d %d", &dz, &inv, &rumb, &ah, &combos);
+            if (got >= 1) {
                 input_set_controller_opts(dz, inv, rumb);
                 g_auto_hide_touch = ah != 0;
+                input_set_combos(got >= 5 ? (combos != 0) : 1);
             }
             fclose(f);
         }

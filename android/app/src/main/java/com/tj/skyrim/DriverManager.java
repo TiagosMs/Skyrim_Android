@@ -364,6 +364,12 @@ public final class DriverManager {
 
     /* Applies environment variables before native libs start Vulkan / DXVK in SkyrimActivity. */
     public static void applyDriverEnv(Context ctx, String selectedId, boolean turbo) {
+        applyDriverEnv(ctx, selectedId, turbo, true, true, true, true);
+    }
+
+    public static void applyDriverEnv(Context ctx, String selectedId, boolean turbo,
+                                      boolean hwcUpscale, boolean hdrR11G11B10F,
+                                      boolean fp16Ps, boolean tuNoconform) {
         try {
             String hookDir = ctx.getApplicationInfo().nativeLibraryDir;
             if (!hookDir.endsWith("/")) hookDir += "/";
@@ -376,10 +382,10 @@ public final class DriverManager {
             Os.setenv("SKYRIM_TMP_LIB_DIR", tmpPath, true);
             Os.setenv("SKYRIM_ADRENO_TURBO", turbo ? "1" : "0", true);
             Os.setenv("DXVK_EXE_NAME", "TESV.exe", true);
-            // Adreno 650 TBDR optimizations (R11G11B10F HDR RT, FP16 PS RelaxedPrecision, HWC 0-ms upscale)
-            Os.setenv("SKY_HDR_R11G11B10F", "1", true);
-            Os.setenv("SKY_FP16_PS", "1", true);
-            Os.setenv("SKY_HWC_UPSCALE", "1", true);
+            // Adreno 650 TBDR optimizations (controlled from Launcher Advanced section)
+            Os.setenv("SKY_HDR_R11G11B10F", hdrR11G11B10F ? "1" : "0", true);
+            Os.setenv("SKY_FP16_PS", fp16Ps ? "1" : "0", true);
+            Os.setenv("SKY_HWC_UPSCALE", hwcUpscale ? "1" : "0", true);
 
             DriverInfo drv = findDriver(ctx, selectedId);
             String cacheTag = (drv != null) ? drv.id : "system";
@@ -398,7 +404,8 @@ public final class DriverManager {
                 Os.setenv("MESA_SHADER_CACHE_DISABLE", "false", true);
                 Os.setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", true);
                 Os.setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", true);
-                Os.setenv("TU_DEBUG", "noconform", true);
+                if (tuNoconform) Os.setenv("TU_DEBUG", "noconform", true);
+                else Os.unsetenv("TU_DEBUG");
                 Os.setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", true);
             } else {
                 Os.unsetenv("SKYRIM_CUSTOM_DRIVER_DIR");

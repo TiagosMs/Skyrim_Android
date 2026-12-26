@@ -93,6 +93,7 @@ static uint32_t vk_of(SDL_Scancode s) {
     case SDL_SCANCODE_END: return 0x23;
     case SDL_SCANCODE_HOME: return 0x24;
     case SDL_SCANCODE_INSERT: return 0x2D;
+    case SDL_SCANCODE_GRAVE: return 0xC0;
     case SDL_SCANCODE_DELETE: return 0x2E;
     default: return 0;
     }
@@ -133,6 +134,14 @@ static void script_events(void) {
     for (int i = 0; i < g_nscript; i++)
         if (!g_script[i].text || g_frames < g_script[i].frame + g_script[i].len) g_script[n++] = g_script[i];
     g_nscript = n;
+}
+
+/* Inject a synthetic DirectInput/Win32 keypress (e.g. F5 Quicksave, F9 Quickload,
+ * Grave '~' console) from gamepad combo shortcuts without affecting virtual XInput state. */
+void platform_inject_key(int sdl_scancode, int frames) {
+    if (g_nscript >= 254 || sdl_scancode <= 0 || sdl_scancode >= SDL_NUM_SCANCODES) return;
+    if (frames < 2) frames = 2;
+    g_script[g_nscript++] = (KeyEv){g_frames + 1, frames, (SDL_Scancode)sdl_scancode, 1};
 }
 
 /* Phone keyboard: the keyboard button (touch.cpp) shows or hides it. The game

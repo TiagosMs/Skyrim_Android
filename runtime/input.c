@@ -23,9 +23,11 @@ static int g_nintendo;        /* swap A/B and X/Y on physical controllers */
 static int g_deadzone_pct = 10;
 static int g_invert_y = 0;
 static int g_rumble_on = 1;
+static int g_combos_on = 1;
 static int g_phys_active = 0; /* set on physical pad input, cleared by touch screen tap */
 
 void input_set_nintendo(int on) { g_nintendo = on; g_packet++; }
+void input_set_combos(int on) { g_combos_on = on != 0; }
 void input_set_controller_opts(int deadzone_pct, int invert_y, int rumble_on) {
     if (deadzone_pct < 0) deadzone_pct = 0;
     if (deadzone_pct > 40) deadzone_pct = 40;
@@ -269,6 +271,45 @@ static void fill_state(int idx, uint32_t g) {
         if (g_virt.rt > rt) rt = g_virt.rt;
         if (g_virt.lx || g_virt.ly) { lx = g_virt.lx; ly = g_virt.ly; }
         if (g_virt.rx || g_virt.ry) { rx = g_virt.rx; ry = g_virt.ry; }
+
+        /* In-game handheld combos while holding Select/Back (0x0020):
+         * Select+LB = Quicksave (F5), Select+RB = Quickload (F9),
+         * Select+Y  = Cycle FPS HUD,  Select+X  = Console (~) + keyboard. */
+        {
+            static uint16_t s_prev_chord = 0;
+            static uint32_t s_last_ms = 0;
+            if (g_combos_on && (b & 0x0020u)) {
+                uint16_t chord = (uint16_t)(b & (0x0100u | 0x0200u | 0x4000u | 0x8000u));
+                uint16_t rising = (uint16_t)(chord & ~s_prev_chord);
+                s_prev_chord = chord;
+                if (chord) {
+                    uint32_t now = SDL_GetTicks();
+                    if (rising && (now - s_last_ms >= 350u)) {
+                        extern void platform_inject_key(int sdl_scancode, int frames);
+                        extern int platform_text_input(int toggle);
+                        extern void touch_cycle_fps_mode(void);
+                        s_last_ms = now;
+                        if (rising & 0x0100u) {
+                            platform_inject_key(SDL_SCANCODE_F5, 6);
+                            LOG("combo: Select+LB -> Quicksave (F5)");
+                        } else if (rising & 0x0200u) {
+                            platform_inject_key(SDL_SCANCODE_F9, 6);
+                            LOG("combo: Select+RB -> Quickload (F9)");
+                        } else if (rising & 0x8000u) {
+                            touch_cycle_fps_mode();
+                        } else if (rising & 0x4000u) {
+                            platform_inject_key(SDL_SCANCODE_GRAVE, 4);
+                            platform_text_input(1);
+                            LOG("combo: Select+X -> Console (~) + keyboard");
+                        }
+                    }
+                    /* Consume chord buttons so Skyrim doesn't also trigger Wait/Attack/Jump */
+                    b &= (uint16_t)~(0x0020u | 0x0100u | 0x0200u | 0x4000u | 0x8000u);
+                }
+            } else {
+                s_prev_chord = 0;
+            }
+        }
     }
     { /* increment dwPacketNumber whenever ANY button, trigger or stick changes */
         static struct { uint16_t b; uint8_t lt, rt; int16_t lx, ly, rx, ry; } last[4];

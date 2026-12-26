@@ -41,11 +41,26 @@ public final class ModManager {
         void onProgress(String message);
     }
 
+    public static final class ConflictDetail {
+        public final String relPath;
+        public final String winnerModName;
+        public final String loserModName;
+        public ConflictDetail(String relPath, String winnerModName, String loserModName) {
+            this.relPath = relPath;
+            this.winnerModName = winnerModName;
+            this.loserModName = loserModName;
+        }
+    }
+
     public static final class ModPackage {
         public final String id;           // folder name inside port/mods/
         public String displayName;
         public boolean enabled;
         public int fileCount;
+        public long sizeBytes = -1;       // computed asynchronously
+        public int overwrittenCount;      // files overwritten by a higher-priority enabled mod
+        public int overridesCount;        // files overwriting a lower-priority enabled mod
+        public final List<ConflictDetail> conflictDetails = new ArrayList<>();
         public final List<String> tags = new ArrayList<>(); // Áudio, Texturas, Meshes, UI, Tradução, Plugins
         public final List<String> pluginFiles = new ArrayList<>();
 
@@ -896,6 +911,74 @@ public final class ModManager {
         byte[] buf = new byte[262144];
         int n;
         while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+    }
+
+    /* Computes disk usage for all mod packages and detects asset file conflicts
+     * among enabled packages (later in list = higher priority = wins overwrite).
+     * Run off the UI thread. */
+    public static void analyzeModConflictsAndSizes(File gameDir, List<ModPackage> pkgs) {
+        if (gameDir == null || pkgs == null || pkgs.isEmpty()) return;
+        File root = modsRoot(gameDir);
+        if (!root.isDirectory()) return;
+
+        // Clear previous analysis
+        for (ModPackage mp : pkgs) {
+            mp.overwrittenCount = 0;
+            mp.overridesCount = 0;
+            mp.conflictDetails.clear();
+        }
+
+        // Map lowercase relPath -> index of last enabled mod that provides it
+        Map<String, Integer> ownerIdx = new HashMap<>(4096);
+        for (int idx = 0; idx < pkgs.size(); idx++) {
+            ModPackage mp = pkgs.get(idx);
+            File dir = new File(root, mp.id);
+            if (!dir.isDirectory()) {
+                mp.sizeBytes = 0;
+                continue;
+            }
+            long[] stats = new long[2]; // [0]=bytes, [1]=files
+            walkModForStatsAndConflicts(dir, "", idx, mp.enabled, pkgs, ownerIdx, stats, 0);
+            mp.sizeBytes = stats[0];
+            if (mp.fileCount <= 0 && stats[1] > 0) mp.fileCount = (int) stats[1];
+        }
+    }
+
+    private static void walkModForStatsAndConflicts(File dir, String relPrefix, int modIdx, boolean enabled,
+                                                    List<ModPackage> pkgs, Map<String, Integer> ownerIdx,
+                                                    long[] stats, int depth) {
+        if (depth > 10) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File f : kids) {
+            String name = f.getName();
+            if (name.equals(".modmeta") || name.equals(".nomedia")) continue;
+            if (f.isDirectory()) {
+                String nextPrefix = relPrefix.isEmpty() ? name.toLowerCase(Locale.US)
+                        : relPrefix + "/" + name.toLowerCase(Locale.US);
+                walkModForStatsAndConflicts(f, nextPrefix, modIdx, enabled, pkgs, ownerIdx, stats, depth + 1);
+            } else if (f.isFile()) {
+                stats[0] += f.length();
+                stats[1] += 1;
+                if (enabled) {
+                    String key = relPrefix.isEmpty() ? name.toLowerCase(Locale.US)
+                            : relPrefix + "/" + name.toLowerCase(Locale.US);
+                    Integer prevIdx = ownerIdx.put(key, modIdx);
+                    if (prevIdx != null && prevIdx != modIdx) {
+                        ModPackage loser = pkgs.get(prevIdx);
+                        ModPackage winner = pkgs.get(modIdx);
+                        loser.overwrittenCount++;
+                        winner.overridesCount++;
+                        if (loser.conflictDetails.size() < 24) {
+                            loser.conflictDetails.add(new ConflictDetail(key, winner.displayName, loser.displayName));
+                        }
+                        if (winner.conflictDetails.size() < 24) {
+                            winner.conflictDetails.add(new ConflictDetail(key, winner.displayName, loser.displayName));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static String queryDisplayName(ContentResolver cr, Uri uri) {
