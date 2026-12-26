@@ -349,12 +349,31 @@ void rt_host_affinity_begin(void) {
 
 void rt_host_affinity_end(void) { pin_guest_thread(); }
 
-/* Background host threads (audio mixer, SDL audio, DXVK shader compilers, watchdog, timers):
+/* Background host threads (DXVK shader compilers, watchdog, timers):
  * offload to Little cores (cpu0-3) so they never preempt big/prime cores. */
 __attribute__((visibility("default"))) void rt_pin_background_thread(void) {
 #ifdef __ANDROID__
     pthread_once(&g_cpu_once, init_cpu_topology);
     if (g_has_little) sched_setaffinity(0, sizeof g_little, &g_little);
+#endif
+}
+
+/* Real-time audio threads (XAudio2 mixer & SDL audio output):
+ * allow Little + Big cores (never Prime cpu7) with elevated audio priority (nice -16)
+ * so DXVK shader compilers on Little cores can never starve audio and cause crackles. */
+__attribute__((visibility("default"))) void rt_pin_audio_thread(void) {
+#ifdef __ANDROID__
+    pthread_once(&g_cpu_once, init_cpu_topology);
+    if (g_has_little || g_has_big) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if ((g_has_little && CPU_ISSET(i, &g_little)) || (g_has_big && CPU_ISSET(i, &g_big)))
+                CPU_SET(i, &set);
+        }
+        sched_setaffinity(0, sizeof set, &set);
+    }
+    setpriority(PRIO_PROCESS, 0, -16);
 #endif
 }
 

@@ -70,6 +70,27 @@ void aaudio_errorCallback(AAudioStream *stream, void *userData, aaudio_result_t 
 
 #define LIB_AAUDIO_SO "libaaudio.so"
 
+static void aaudio_ConfigureBufferSize(AAudioStream *stream, int32_t spec_samples)
+{
+    int32_t burst = ctx.AAudioStream_getFramesPerBurst(stream);
+    int32_t cap = ctx.AAudioStream_getBufferCapacityInFrames(stream);
+    int32_t cur = ctx.AAudioStream_getBufferSizeInFrames(stream);
+    if (burst > 0 && cap > 0) {
+        int32_t want_frames = burst * 4;
+        if (spec_samples * 2 > want_frames) {
+            want_frames = ((spec_samples * 2 + burst - 1) / burst) * burst;
+        }
+        if (want_frames > cap) {
+            want_frames = (cap / burst) * burst;
+            if (want_frames < burst) want_frames = cap;
+        }
+        /* Only enlarge tiny low-latency buffers; never shrink a generous AudioFlinger buffer */
+        if (cur <= 0 || want_frames > cur) {
+            ctx.AAudioStream_setBufferSizeInFrames(stream, want_frames);
+        }
+    }
+}
+
 static int aaudio_OpenDevice(_THIS, const char *devname)
 {
     struct SDL_PrivateAudioData *private;
@@ -155,6 +176,10 @@ static int aaudio_OpenDevice(_THIS, const char *devname)
     }
 
     private->frame_size = this->spec.channels * (SDL_AUDIO_BITSIZE(this->spec.format) / 8);
+
+    if (!iscapture) {
+        aaudio_ConfigureBufferSize(private->stream, (int32_t)this->spec.samples);
+    }
 
     res = ctx.AAudioStream_requestStart(private->stream);
     if (res != AAUDIO_OK) {
@@ -269,6 +294,10 @@ static int RebuildAAudioStream(SDL_AudioDevice *device)
         }
     }
 
+    if (!iscapture) {
+        aaudio_ConfigureBufferSize(hidden->stream, (int32_t)device->spec.samples);
+    }
+
     res = ctx.AAudioStream_requestStart(hidden->stream);
     if (res != AAUDIO_OK) {
         LOGI("SDL Failed AAudioStream_requestStart %d iscapture:%d", res, iscapture);
@@ -299,16 +328,40 @@ static int RecoverAAudioDevice(SDL_AudioDevice *device)
 static void aaudio_PlayDevice(_THIS)
 {
     struct SDL_PrivateAudioData *private = this->hidden;
-    aaudio_result_t res;
-    int64_t timeoutNanoseconds = 1 * 1000 * 1000; /* 8 ms */
-    res = ctx.AAudioStream_write(private->stream, private->mixbuf, private->mixlen / private->frame_size, timeoutNanoseconds);
-    if (res < 0) {
-        LOGI("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
-        if (RecoverAAudioDevice(this) < 0) {
-            return;  /* oh well, we went down hard. */
+    const Uint8 *ptr = private->mixbuf;
+    int32_t remaining = (int32_t)(private->mixlen / private->frame_size);
+    /* Blocking write timeout = 2x buffer duration (min 50 ms) so partial writes are never dropped */
+    int64_t timeoutNanoseconds = ((int64_t)this->spec.samples * 2000000000LL) / (this->spec.freq > 0 ? this->spec.freq : 48000);
+    int zero_retries = 0;
+    int recover_tries = 0;
+    if (timeoutNanoseconds < 50000000LL) {
+        timeoutNanoseconds = 50000000LL;
+    }
+
+    while (remaining > 0 && SDL_AtomicGet(&this->enabled)) {
+        aaudio_result_t res = ctx.AAudioStream_write(private->stream, ptr, remaining, timeoutNanoseconds);
+        if (res < 0) {
+            LOGI("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
+            if (++recover_tries > 2 || RecoverAAudioDevice(this) < 0) {
+                return;  /* oh well, we went down hard. */
+            }
+            zero_retries = 0;
+        } else if (res == 0) {
+            if (ctx.AAudioStream_getState(private->stream) != AAUDIO_STREAM_STATE_STARTED) {
+                return;  /* stream paused/stopped (e.g. Android sleep/background) */
+            }
+            if (++zero_retries >= 4) {
+                if (++recover_tries <= 2 && RecoverAAudioDevice(this) == 0) {
+                    zero_retries = 0;
+                    continue;
+                }
+                return;
+            }
+        } else {
+            zero_retries = 0;
+            ptr += (size_t)res * (size_t)private->frame_size;
+            remaining -= (int32_t)res;
         }
-    } else {
-        LOGI("SDL AAudio play: %d frames, wanted:%d frames", (int)res, private->mixlen / private->frame_size);
     }
 
 #if 0
