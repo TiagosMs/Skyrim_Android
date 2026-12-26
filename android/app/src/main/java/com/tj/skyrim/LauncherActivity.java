@@ -1843,6 +1843,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             put(ini, "General", "bUseThreadedMeshes", "1");
             put(ini, "General", "bUseThreadedTextures", "1");
             put(ini, "General", "bUseThreadedLOD", "1");
+            put(ini, "Display", "iPresentInterval", chk("vsync", true) ? "1" : "0");
             if (perf) {
                 // Cut grass overdraw 3x-4x & disable CPU vertex-skinned trees in forests
                 put(ini, "Grass", "iMinGrassSize", "65");

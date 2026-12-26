@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.system.Os;
 import android.view.Display;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -38,22 +39,15 @@ public class SkyrimActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         saveLastExit();
         SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        try {
+            boolean vsync = prefs.getBoolean("vsync", false);
+            Os.setenv("SKY_VSYNC", vsync ? "1" : "0", true);
+        } catch (Throwable ignored) {
+        }
         DriverManager.applyDriverEnv(this,
                 prefs.getString("vulkan_driver", ""),
                 prefs.getBoolean("gpu_turbo", false));
         super.onCreate(savedInstanceState);
-        // On 90/120 Hz panels, hint 60 Hz display refresh when FPS limit is 60 (or VSync is on)
-        // to eliminate 3:2 frame-pacing judder on 90 Hz Snapdragon 865 screens.
-        try {
-            int fpsLimitIdx = prefs.getInt("fps_limit", 6);
-            boolean vsync = prefs.getBoolean("vsync", true);
-            if (fpsLimitIdx == 6 || (fpsLimitIdx == 0 && vsync)) {
-                WindowManager.LayoutParams lp = getWindow().getAttributes();
-                lp.preferredRefreshRate = 60.0f;
-                getWindow().setAttributes(lp);
-            }
-        } catch (Throwable ignored) {
-        }
         if (BuildConfig.DUAL) startHudScreen();
     }
 

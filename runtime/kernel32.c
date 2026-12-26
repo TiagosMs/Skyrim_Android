@@ -315,18 +315,12 @@ static void pin_guest_slot(int slot) {
         CPU_SET(g_guest_cpu, &set);
         sched_setaffinity(0, sizeof set, &set);
     } else if (g_fast_set) {
-        if (slot == 0 && g_prime_cpu >= 0 && g_has_big) {
-            /* Main/render thread gets dedicated Prime core (2.84 GHz + 512 KB L2) */
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(g_prime_cpu, &set);
-            sched_setaffinity(0, sizeof set, &set);
-        } else if (slot > 0 && g_prime_cpu >= 0 && g_has_big) {
-            /* Guest workers use the 3 Big cores without preempting Main on Prime */
-            sched_setaffinity(0, sizeof g_big, &g_big);
-        } else {
-            sched_setaffinity(0, sizeof g_fast, &g_fast);
-        }
+        /* Qualcomm Android kernels reject single-core pinning to an isolated/core_ctl
+         * prime core (EINVAL on cpu7 alone), which previously stranded cpu7 at 0%.
+         * Keep all guest threads on all fast A77 cores (g_fast = cpu4-7) and boost
+         * slot 0 (Main/render) priority to nice -8 so EAS/WALT places it on Prime cpu7. */
+        sched_setaffinity(0, sizeof g_fast, &g_fast);
+        if (slot == 0) setpriority(PRIO_PROCESS, 0, -8);
     }
 #else
     (void)slot;
@@ -335,8 +329,8 @@ static void pin_guest_slot(int slot) {
 
 static void pin_guest_thread(void) { pin_guest_slot(t_thread_slot); }
 
-/* Render-critical host threads (DXVK CS/Submit/Turnip): run on Big cores (cpu4-6),
- * keeping Prime (cpu7) dedicated to Skyrim's main render thread. */
+/* Render-critical host threads (DXVK CS/Submit/Turnip): run on all fast A77 cores (cpu4-7),
+ * or all non-guest cores in singlecore mode. */
 void rt_host_affinity_begin(void) {
 #ifdef __ANDROID__
     pthread_once(&g_cpu_once, init_cpu_topology);
@@ -347,8 +341,8 @@ void rt_host_affinity_begin(void) {
         for (int i = 0; i < n && i < CPU_SETSIZE; i++)
             if (i != g_guest_cpu || n == 1) CPU_SET(i, &set);
         sched_setaffinity(0, sizeof set, &set);
-    } else if (g_fast_set && g_has_big) {
-        sched_setaffinity(0, sizeof g_big, &g_big);
+    } else if (g_fast_set) {
+        sched_setaffinity(0, sizeof g_fast, &g_fast);
     }
 #endif
 }
@@ -498,7 +492,7 @@ SHIM(GetCurrentThread) { RET(0xFFFFFFFEu, 0); }
 SHIM(GetCurrentProcess) { RET(0xFFFFFFFFu, 0); }
 SHIM(SetThreadPriority) {
     int prio = (int32_t)ARG(1);
-    if (ARG(0) == 0xFFFFFFFEu) {
+    if (ARG(0) == 0xFFFFFFFEu && t_thread_slot != 0) {
         int nice_val = prio <= -2 ? 12 : prio == -1 ? 6 : prio == 0 ? 0 : -4;
         setpriority(PRIO_PROCESS, 0, nice_val);
         if (prio <= -2) rt_pin_background_thread();
@@ -620,7 +614,7 @@ SHIM(EnterCriticalSection) {
     pthread_mutex_t *m = cs_get(c, cs);
     if (pthread_mutex_trylock(m) != 0) {
         uint32_t spin = M32(cs + 4) & 0x00FFFFFFu;
-        if (spin > 4000) spin = 4000;
+        if (spin > 256) spin = 256;
         int got = 0;
         for (uint32_t i = 0; i < spin; i++) {
 #if defined(__aarch64__)
@@ -759,10 +753,16 @@ static char g_mod_dirs[MAX_MOD_DIRS][1024];
 static size_t g_mod_dir_len[MAX_MOD_DIRS];
 static int g_nvfs_mods;
 
-/* Open-addressed FNV-1a hash table mapping lowercase Data-relative path -> host path. */
+/* Open-addressed FNV-1a hash tables for lazy per-directory VFS RAM indexing:
+ * - g_vfs_ht:      lowercase Data-relative path -> winning host path (mod overrides vanilla Data/)
+ * - g_vfs_dir_ht:  "<root_idx>:<rel_dir>" -> exact host dir path for roots containing that subdir
+ * - g_vfs_loaded:  lowercase rel_dir set -> directories whose direct children are already cached
+ * Startup scans ONLY top-level Data/ + mod roots (<5 ms instead of 25 s on 68k loose .fuz files);
+ * subdirectories are read once on first access via readdir() and cached in RAM forever. */
 typedef struct { uint64_t hash; uint32_t key_off; uint32_t val_off; } VfsEnt;
-static VfsEnt *g_vfs_ht;
-static size_t g_vfs_cap, g_vfs_len;
+typedef struct { VfsEnt *tab; size_t cap, len; } VfsMap;
+static VfsMap g_vfs_ht, g_vfs_dir_ht, g_vfs_loaded;
+static int g_nvfs_roots;
 static char *g_vfs_pool;
 static size_t g_vfs_pool_len, g_vfs_pool_cap;
 static int g_vfs_ready;
@@ -781,14 +781,10 @@ static uint64_t vfs_hash_ci(const char *s, char *norm_out, size_t norm_sz, size_
         h ^= c;
         h *= 1099511628211ull;
     }
-    while (n > 0 && norm_out && norm_out[n - 1] == '/') {
-        n--;
-        /* recompute cleanly if trailing slash existed */
-    }
+    while (n > 0 && norm_out && norm_out[n - 1] == '/') n--;
     if (norm_out) {
         if (n >= norm_sz) n = norm_sz - 1;
         norm_out[n] = 0;
-        /* ensure hash matches final trimmed norm_out */
         h = 14695981039346656037ull;
         for (size_t i = 0; i < n; i++) { h ^= (unsigned char)norm_out[i]; h *= 1099511628211ull; }
     }
@@ -796,9 +792,15 @@ static uint64_t vfs_hash_ci(const char *s, char *norm_out, size_t norm_sz, size_
     return h ? h : 1;
 }
 
+static uint64_t vfs_hash_raw(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+
 static uint32_t vfs_pool_add(const char *s, size_t len) {
     if (g_vfs_pool_len + len + 1 > g_vfs_pool_cap) {
-        size_t ncap = g_vfs_pool_cap ? g_vfs_pool_cap * 2 : (4u << 20);
+        size_t ncap = g_vfs_pool_cap ? g_vfs_pool_cap * 2 : (1u << 20);
         while (ncap < g_vfs_pool_len + len + 1) ncap *= 2;
         char *np = realloc(g_vfs_pool, ncap);
         if (!np) return 0;
@@ -811,44 +813,111 @@ static uint32_t vfs_pool_add(const char *s, size_t len) {
     return off;
 }
 
-static void vfs_ht_grow(size_t new_cap) {
+static void vfs_map_grow(VfsMap *m, size_t new_cap) {
     VfsEnt *nt = calloc(new_cap, sizeof(VfsEnt));
     if (!nt) return;
     size_t mask = new_cap - 1;
-    for (size_t i = 0; i < g_vfs_cap; i++) {
-        if (!g_vfs_ht[i].hash || g_vfs_ht[i].val_off == 0) continue;
-        size_t idx = (size_t)g_vfs_ht[i].hash & mask;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (!m->tab[i].hash || m->tab[i].val_off == 0) continue;
+        size_t idx = (size_t)m->tab[i].hash & mask;
         while (nt[idx].hash) idx = (idx + 1) & mask;
-        nt[idx] = g_vfs_ht[i];
+        nt[idx] = m->tab[i];
     }
-    free(g_vfs_ht);
-    g_vfs_ht = nt;
-    g_vfs_cap = new_cap;
+    free(m->tab);
+    m->tab = nt;
+    m->cap = new_cap;
 }
 
-static void vfs_index_put_locked(const char *rel_norm, uint64_t h, size_t rlen, const char *host, int overwrite) {
-    if (!g_vfs_cap || (g_vfs_len + 1) * 10 >= g_vfs_cap * 7)
-        vfs_ht_grow(g_vfs_cap ? g_vfs_cap * 2 : 16384);
-    if (!g_vfs_ht) return;
-    size_t mask = g_vfs_cap - 1;
+static void vfs_map_put_locked(VfsMap *m, const char *key, uint64_t h, size_t klen, const char *val, int overwrite) {
+    if (!m->cap || (m->len + 1) * 10 >= m->cap * 7)
+        vfs_map_grow(m, m->cap ? m->cap * 2 : 1024);
+    if (!m->tab) return;
+    size_t mask = m->cap - 1;
     size_t idx = (size_t)h & mask;
-    while (g_vfs_ht[idx].hash) {
-        if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, rel_norm)) {
-            if (overwrite || g_vfs_ht[idx].val_off == 0) {
-                uint32_t vo = vfs_pool_add(host, strlen(host));
-                if (vo) g_vfs_ht[idx].val_off = vo;
+    while (m->tab[idx].hash) {
+        if (m->tab[idx].hash == h && !strcmp(g_vfs_pool + m->tab[idx].key_off, key)) {
+            if (overwrite || m->tab[idx].val_off == 0) {
+                uint32_t vo = val ? vfs_pool_add(val, strlen(val)) : 1u;
+                if (vo) m->tab[idx].val_off = vo;
             }
             return;
         }
         idx = (idx + 1) & mask;
     }
-    uint32_t ko = vfs_pool_add(rel_norm, rlen);
-    uint32_t vo = vfs_pool_add(host, strlen(host));
+    uint32_t ko = vfs_pool_add(key, klen);
+    uint32_t vo = val ? vfs_pool_add(val, strlen(val)) : 1u;
     if (!ko || !vo) return;
-    g_vfs_ht[idx].hash = h;
-    g_vfs_ht[idx].key_off = ko;
-    g_vfs_ht[idx].val_off = vo;
-    g_vfs_len++;
+    m->tab[idx].hash = h;
+    m->tab[idx].key_off = ko;
+    m->tab[idx].val_off = vo;
+    m->len++;
+}
+
+static uint32_t vfs_map_get_locked(const VfsMap *m, const char *key, uint64_t h) {
+    if (!m->tab || !m->cap) return 0;
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (m->tab[idx].hash) {
+        if (m->tab[idx].hash == h && !strcmp(g_vfs_pool + m->tab[idx].key_off, key))
+            return m->tab[idx].val_off;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static void vfs_ensure_dir_locked(const char *rel_dir) {
+    size_t rlen = strlen(rel_dir);
+    uint64_t rh = vfs_hash_raw(rel_dir, rlen);
+    if (vfs_map_get_locked(&g_vfs_loaded, rel_dir, rh)) return;
+    if (rlen > 0) {
+        const char *sl = strrchr(rel_dir, '/');
+        if (sl) {
+            char parent[1024];
+            size_t plen = (size_t)(sl - rel_dir);
+            if (plen >= sizeof parent) plen = sizeof parent - 1;
+            memcpy(parent, rel_dir, plen);
+            parent[plen] = 0;
+            vfs_ensure_dir_locked(parent);
+        } else {
+            vfs_ensure_dir_locked("");
+        }
+    }
+    char dkey[1088], child_host[1024], child_rel[1024], norm[1024];
+    for (int r = 0; r < g_nvfs_roots; r++) {
+        size_t dklen = (size_t)snprintf(dkey, sizeof dkey, "%d:%s", r, rel_dir);
+        uint32_t ho = vfs_map_get_locked(&g_vfs_dir_ht, dkey, vfs_hash_raw(dkey, dklen));
+        if (!ho) continue;
+        /* Copy host_dir onto stack before pool reallocs can move g_vfs_pool! */
+        char host_dir[1024];
+        snprintf(host_dir, sizeof host_dir, "%s", g_vfs_pool + ho);
+        DIR *d = opendir(host_dir);
+        if (!d) continue;
+        int dfd = dirfd(d);
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            const char *name = de->d_name;
+            if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) continue;
+            if (!strcmp(name, ".nomedia") || !strcmp(name, ".modmeta")) continue;
+            snprintf(child_host, sizeof child_host, "%s/%s", host_dir, name);
+            if (rlen) snprintf(child_rel, sizeof child_rel, "%s/%s", rel_dir, name);
+            else snprintf(child_rel, sizeof child_rel, "%s", name);
+            size_t nlen = 0;
+            uint64_t h = vfs_hash_ci(child_rel, norm, sizeof norm, &nlen);
+            vfs_map_put_locked(&g_vfs_ht, norm, h, nlen, child_host, 1);
+            int is_dir = 0;
+            if (de->d_type == DT_DIR) is_dir = 1;
+            else if (de->d_type == DT_UNKNOWN) {
+                struct stat st;
+                if (fstatat(dfd, name, &st, 0) == 0 && S_ISDIR(st.st_mode)) is_dir = 1;
+            }
+            if (is_dir) {
+                size_t cklen = (size_t)snprintf(dkey, sizeof dkey, "%d:%s", r, norm);
+                vfs_map_put_locked(&g_vfs_dir_ht, dkey, vfs_hash_raw(dkey, cklen), cklen, child_host, 1);
+            }
+        }
+        closedir(d);
+    }
+    vfs_map_put_locked(&g_vfs_loaded, rel_dir, rh, rlen, NULL, 1);
 }
 
 static void vfs_index_put(const char *drel, const char *host) {
@@ -858,7 +927,7 @@ static void vfs_index_put(const char *drel, const char *host) {
     uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
     if (!nlen) return;
     pthread_rwlock_wrlock(&g_vfs_rwlock);
-    vfs_index_put_locked(norm, h, nlen, host, 1);
+    vfs_map_put_locked(&g_vfs_ht, norm, h, nlen, host, 1);
     pthread_rwlock_unlock(&g_vfs_rwlock);
 }
 
@@ -869,12 +938,12 @@ static void vfs_index_remove(const char *drel) {
     uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
     if (!nlen) return;
     pthread_rwlock_wrlock(&g_vfs_rwlock);
-    if (g_vfs_ht && g_vfs_cap) {
-        size_t mask = g_vfs_cap - 1;
+    if (g_vfs_ht.tab && g_vfs_ht.cap) {
+        size_t mask = g_vfs_ht.cap - 1;
         size_t idx = (size_t)h & mask;
-        while (g_vfs_ht[idx].hash) {
-            if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, norm)) {
-                g_vfs_ht[idx].val_off = 0;
+        while (g_vfs_ht.tab[idx].hash) {
+            if (g_vfs_ht.tab[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht.tab[idx].key_off, norm)) {
+                g_vfs_ht.tab[idx].val_off = 0;
                 break;
             }
             idx = (idx + 1) & mask;
@@ -884,55 +953,37 @@ static void vfs_index_remove(const char *drel) {
 }
 
 static int vfs_index_find(const char *drel, char *out, size_t outsz) {
-    char norm[1024];
+    char norm[1024], parent[1024];
     size_t nlen = 0;
     uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
     if (!nlen) return 0;
-    int hit = 0;
+    const char *sl = strrchr(norm, '/');
+    size_t plen = sl ? (size_t)(sl - norm) : 0;
+    memcpy(parent, norm, plen);
+    parent[plen] = 0;
+    uint64_t ph = vfs_hash_raw(parent, plen);
+
     pthread_rwlock_rdlock(&g_vfs_rwlock);
-    if (g_vfs_ht && g_vfs_cap) {
-        size_t mask = g_vfs_cap - 1;
-        size_t idx = (size_t)h & mask;
-        while (g_vfs_ht[idx].hash) {
-            if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, norm)) {
-                if (g_vfs_ht[idx].val_off) {
-                    snprintf(out, outsz, "%s", g_vfs_pool + g_vfs_ht[idx].val_off);
-                    hit = 1;
-                }
-                break;
-            }
-            idx = (idx + 1) & mask;
-        }
+    uint32_t vo = vfs_map_get_locked(&g_vfs_ht, norm, h);
+    if (vo) {
+        snprintf(out, outsz, "%s", g_vfs_pool + vo);
+        pthread_rwlock_unlock(&g_vfs_rwlock);
+        return 1;
+    }
+    int dir_loaded = vfs_map_get_locked(&g_vfs_loaded, parent, ph) != 0;
+    pthread_rwlock_unlock(&g_vfs_rwlock);
+    if (dir_loaded) return 0;
+
+    pthread_rwlock_wrlock(&g_vfs_rwlock);
+    vfs_ensure_dir_locked(parent);
+    vo = vfs_map_get_locked(&g_vfs_ht, norm, h);
+    int hit = 0;
+    if (vo) {
+        snprintf(out, outsz, "%s", g_vfs_pool + vo);
+        hit = 1;
     }
     pthread_rwlock_unlock(&g_vfs_rwlock);
     return hit;
-}
-
-static void vfs_walk_dir(const char *host_dir, const char *rel_prefix, int overwrite) {
-    DIR *d = opendir(host_dir);
-    if (!d) return;
-    int dfd = dirfd(d);
-    struct dirent *de;
-    char child_host[1024], child_rel[1024], norm[1024];
-    while ((de = readdir(d))) {
-        const char *name = de->d_name;
-        if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) continue;
-        if (!strcmp(name, ".nomedia") || !strcmp(name, ".modmeta")) continue;
-        snprintf(child_host, sizeof child_host, "%s/%s", host_dir, name);
-        if (rel_prefix[0]) snprintf(child_rel, sizeof child_rel, "%s/%s", rel_prefix, name);
-        else snprintf(child_rel, sizeof child_rel, "%s", name);
-        size_t nlen = 0;
-        uint64_t h = vfs_hash_ci(child_rel, norm, sizeof norm, &nlen);
-        vfs_index_put_locked(norm, h, nlen, child_host, overwrite);
-        int is_dir = 0;
-        if (de->d_type == DT_DIR) is_dir = 1;
-        else if (de->d_type == DT_UNKNOWN) {
-            struct stat st;
-            if (fstatat(dfd, name, &st, 0) == 0 && S_ISDIR(st.st_mode)) is_dir = 1;
-        }
-        if (is_dir) vfs_walk_dir(child_host, child_rel, overwrite);
-    }
-    closedir(d);
 }
 
 void rt_init_mods(void) {
@@ -960,15 +1011,14 @@ void rt_init_mods(void) {
         }
         fclose(f);
     }
-    /* Reserve pool byte 0 as sentinel (val_off == 0 means deleted/empty) */
+    /* Reserve pool bytes 0..1 as sentinels (0 = empty/deleted, 1 = boolean set member) */
     g_vfs_pool_len = 0;
     vfs_pool_add("", 0);
-    /* Index vanilla Data/ first, then overlay active mod packages in priority order (later wins). */
+    vfs_pool_add("", 0);
     char data_dir[1024];
     snprintf(data_dir, sizeof data_dir, "%s/Data", g_game_dir);
     struct stat dst;
     if (stat(data_dir, &dst) != 0) {
-        /* case-insensitive fallback for Data directory name */
         DIR *gd = opendir(g_game_dir);
         if (gd) {
             struct dirent *de;
@@ -981,13 +1031,19 @@ void rt_init_mods(void) {
             closedir(gd);
         }
     }
-    vfs_walk_dir(data_dir, "", 1);
+    /* Seed root 0 (vanilla Data/) and roots 1..N (active mods), then scan ONLY top level. */
+    g_nvfs_roots = 1 + g_nvfs_mods;
+    char dkey[32];
+    size_t dklen = (size_t)snprintf(dkey, sizeof dkey, "0:");
+    vfs_map_put_locked(&g_vfs_dir_ht, dkey, vfs_hash_raw(dkey, dklen), dklen, data_dir, 1);
     for (int i = 0; i < g_nvfs_mods; i++) {
-        vfs_walk_dir(g_mod_dirs[i], "", 1);
+        dklen = (size_t)snprintf(dkey, sizeof dkey, "%d:", i + 1);
+        vfs_map_put_locked(&g_vfs_dir_ht, dkey, vfs_hash_raw(dkey, dklen), dklen, g_mod_dirs[i], 1);
     }
+    vfs_ensure_dir_locked("");
     g_vfs_ready = 1;
-    LOG("vfs: %d active mod(s), %zu Data/mod entries indexed in RAM (%.1f MB)",
-        g_nvfs_mods, g_vfs_len, (double)g_vfs_pool_len / (1024.0 * 1024.0));
+    LOG("vfs: %d active mod(s), lazy per-dir RAM cache ready (%zu top-level entries)",
+        g_nvfs_mods, g_vfs_ht.len);
 }
 
 /* Directory listings for case-insensitive lookups. Android's shared storage

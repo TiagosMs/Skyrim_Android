@@ -178,7 +178,13 @@ static void pp_from_guest(uint32_t g, D3DPRESENT_PARAMETERS *pp) {
     pp->Flags = M32(g + 44);
     pp->FullScreen_RefreshRateInHz = 0;
     pp->PresentationInterval = M32(g + 52);
-#ifndef GAME_SKYRIM
+#ifdef GAME_SKYRIM
+    // Honor Launcher VSync switch explicitly: SKY_VSYNC=0 forces IMMEDIATE (VK_PRESENT_MODE_MAILBOX_KHR,
+    // tear-free via Android SurfaceFlinger with zero 60->30 FIFO cliffs).
+    if (const char *vs = getenv("SKY_VSYNC")) {
+        pp->PresentationInterval = (vs[0] == '0') ? D3DPRESENT_INTERVAL_IMMEDIATE : D3DPRESENT_INTERVAL_ONE;
+    }
+#else
     // The VSync menu item controls the touch overlay instead (touch.cpp).
     // Phones always present with vsync; desktop test runs never wait for it.
     if (touch_available())
