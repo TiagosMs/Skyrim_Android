@@ -9,6 +9,7 @@
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <string>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <adrenotools/driver.h>
 
@@ -78,13 +79,41 @@ void write_gpu_status(const char *save_dir, const char *mode, const char *detail
     fprintf(f, "%s\n%s\n", mode, detail ? detail : "");
     fclose(f);
 }
+int read_sysfs_int(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+void restore_turbo_on_exit(void) {
+    adrenotools_set_turbo(false);
+}
 } // namespace
 
 extern "C" void rt_init_vulkan_driver(const char *save_dir) {
     const char *turbo = getenv("SKYRIM_ADRENO_TURBO");
     if (turbo && atoi(turbo) != 0) {
         adrenotools_set_turbo(true);
-        LOG("vulkan: Adreno GPU turbo mode enabled");
+        usleep(15000);
+        int cur = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/clock_mhz");
+        int minc = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/min_clock_mhz");
+        int maxc = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/max_clock_mhz");
+        if (cur > 0 && minc > 0 && cur <= minc + 20) {
+            /* On some Snapdragon kernels (e.g. MANGMI Pocket_Max SD865), KGSL_PROP_PWRCTRL=0
+             * disables devfreq while stuck at idle min clock (305 MHz) instead of boosting! */
+            adrenotools_set_turbo(false);
+            LOG("vulkan: Adreno turbo froze GPU at %d MHz (min=%d max=%d) — reverted to dynamic KGSL scaling",
+                cur, minc, maxc);
+        } else {
+            atexit(restore_turbo_on_exit);
+            LOG("vulkan: Adreno GPU turbo mode enabled (%d MHz / max %d MHz)", cur, maxc);
+        }
+    } else {
+        /* Always clear any sticky kernel-wide KGSL_PROP_PWRCTRL=0 state left by prior runs. */
+        adrenotools_set_turbo(false);
     }
 
     const char *hook_env = getenv("SKYRIM_HOOK_LIB_DIR");

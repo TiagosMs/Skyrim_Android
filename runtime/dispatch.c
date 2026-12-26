@@ -159,6 +159,7 @@ static void *wd_thread(void *arg) {
                 }
 #endif
             }
+            fflush(stderr);
         }
 #ifndef __ANDROID__
         if (tick == 26) {
