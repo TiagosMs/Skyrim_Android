@@ -22,7 +22,7 @@
 #include <SDL2/SDL.h>
 #endif
 
-uint8_t *MEM;
+uint8_t *MEM __attribute__((visibility("hidden")));
 int g_log_level = 1;
 char g_game_dir[1024] = ".";
 char g_save_dir[1024] = "./save";
@@ -484,7 +484,10 @@ int main(int argc, char **argv) {
             mkdir(base, 0777);
             mkdir(g_save_dir, 0777);
             snprintf(logp, sizeof logp, "%s/log.txt", base);
-            if (freopen(logp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+            if (freopen(logp, "w", stderr)) {
+                static char s_logbuf[65536];
+                setvbuf(stderr, s_logbuf, _IOFBF, sizeof s_logbuf);
+            }
             if (!env) g_log_level = 1;
         }
         argc = 1;  /* consumed */

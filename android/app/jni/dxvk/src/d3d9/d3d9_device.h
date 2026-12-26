@@ -92,8 +92,15 @@ namespace dxvk {
     constexpr static uint32_t DefaultFrameLatency = 3;
     constexpr static uint32_t MaxFrameLatency     = 20;
 
+#ifdef __ANDROID__
+    // Tile-based mobile GPUs (Adreno 650 TBDR) lose heavily to 0.75 ms micro-flushes;
+    // coalesce draws into fewer, larger Vulkan submits to preserve GMEM binning.
+    constexpr static uint32_t MinFlushIntervalUs = 4000;
+    constexpr static uint32_t IncFlushIntervalUs = 1000;
+#else
     constexpr static uint32_t MinFlushIntervalUs = 750;
     constexpr static uint32_t IncFlushIntervalUs = 250;
+#endif
     constexpr static uint32_t MaxPendingSubmits = 6;
 
     constexpr static uint32_t NullStreamIdx = caps::MaxStreams;

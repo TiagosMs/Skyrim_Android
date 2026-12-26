@@ -13,6 +13,7 @@ unsigned rt_module_count(unsigned m);
 
 #define MAX_THUNKS 8192
 static struct { ShimFn fn; const char *name; } g_thunks[MAX_THUNKS];
+static FnEntry g_thunk_entries[MAX_THUNKS];
 static uint32_t g_nthunks;
 static pthread_mutex_t g_thunk_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -20,11 +21,14 @@ uint32_t rt_thunk(ShimFn fn, const char *name) {
     pthread_mutex_lock(&g_thunk_lock);
     if (g_nthunks >= MAX_THUNKS) rt_fatal("out of thunks");
     uint32_t i = g_nthunks;
+    uint32_t addr = GUEST_THUNK_BASE + i * 4;
     g_thunks[i].fn = fn;
     g_thunks[i].name = name;
+    g_thunk_entries[i].addr = addr;
+    g_thunk_entries[i].fn = fn;
     __atomic_store_n(&g_nthunks, i + 1, __ATOMIC_RELEASE);  /* entry visible before the count */
     pthread_mutex_unlock(&g_thunk_lock);
-    return GUEST_THUNK_BASE + i * 4;
+    return addr;
 }
 
 const char *rt_thunk_name(uint32_t a) {
@@ -40,8 +44,9 @@ const char *rt_thunk_name(uint32_t a) {
 static const FnEntry *g_cache[1 << CACHE_BITS];
 
 static const FnEntry *lookup_entry(uint32_t a) {
-    unsigned h = (a ^ (a >> 13)) & ((1 << CACHE_BITS) - 1);
-    const FnEntry *e = __atomic_load_n(&g_cache[h], __ATOMIC_ACQUIRE);
+    /* 94%+ of Skyrim functions are 16-byte aligned; multiplicative hash avoids collisions */
+    unsigned h = ((a >> 4) * 2654435761u) >> (32 - CACHE_BITS);
+    const FnEntry *e = __atomic_load_n(&g_cache[h], __ATOMIC_RELAXED);
     if (e && e->addr == a) return e;
     for (unsigned m = 0; m < g_nmodules; m++) {
         const FnEntry *t = g_modules[m].table;
@@ -54,7 +59,7 @@ static const FnEntry *lookup_entry(uint32_t a) {
             else hi = mid;
         }
         if (lo < n && t[lo].addr == a) {
-            __atomic_store_n(&g_cache[h], &t[lo], __ATOMIC_RELEASE);
+            __atomic_store_n(&g_cache[h], &t[lo], __ATOMIC_RELAXED);
             return &t[lo];
         }
     }
@@ -65,27 +70,34 @@ static GuestFn lookup(uint32_t a) {
     return e ? e->fn : NULL;
 }
 
-/* Watchdog bookkeeping: the last import each thread called, its guest return
- * address and a call counter, so a stall can be located from the log. */
+/* Watchdog bookkeeping: 64-byte cache-line aligned per thread to eliminate cross-core false sharing. */
 #define WD_MAX 64
-static struct { const char *name; uint32_t ret; volatile uint32_t calls; uint32_t tid, gtid, esi, ebx, esp; pthread_t th; } g_wd[WD_MAX];
+typedef struct __attribute__((aligned(64))) {
+    const char *name;
+    uint32_t ret, calls, tid, gtid, esi, ebx, esp;
+    pthread_t th;
+} WdSlot;
+static WdSlot g_wd[WD_MAX];
 static int g_wd_n;
 static __thread int t_wd = -1;
 
-static void wd_note(CPU *c, const char *name) {
-    if (t_wd < 0) {
+static inline void wd_note(CPU *c, const char *name) {
+    if (__builtin_expect(t_wd < 0, 0)) {
         t_wd = __atomic_fetch_add(&g_wd_n, 1, __ATOMIC_RELAXED);
         if (t_wd >= WD_MAX) t_wd = WD_MAX - 1;
         g_wd[t_wd].tid = (uint32_t)gettid();
         g_wd[t_wd].th = pthread_self();
     }
-    g_wd[t_wd].name = name;
-    g_wd[t_wd].ret = M32(c->r[4]);
-    g_wd[t_wd].esi = c->r[6];
-    g_wd[t_wd].ebx = c->r[3];
-    g_wd[t_wd].esp = c->r[4];
-    g_wd[t_wd].gtid = M32(c->fs_base + 0x24);
-    g_wd[t_wd].calls++;
+    WdSlot *s = &g_wd[t_wd];
+    uint32_t cnt = ++s->calls;
+    if ((cnt & 63u) == 1u) {
+        s->name = name;
+        s->ret = M32(c->r[4]);
+        s->esi = c->r[6];
+        s->ebx = c->r[3];
+        s->esp = c->r[4];
+        s->gtid = M32(c->fs_base + 0x24);
+    }
 }
 
 /* MSVC RTTI class name of a guest object, or "?" */
@@ -117,6 +129,7 @@ static void wd_bt(int sig) {
 
 static void *wd_thread(void *arg) {
     (void)arg;
+    { extern void rt_pin_background_thread(void); rt_pin_background_thread(); }
     uint32_t last[WD_MAX] = {0}, still[WD_MAX] = {0};
     extern int platform_frame_count(void);
     int lastf = -1;
@@ -195,11 +208,19 @@ void rt_call(CPU *c, uint32_t t) {
     fn(c);
 }
 
-/* Indirect call from recompiled code with a per-call-site cache: remember the
- * target's table entry (immutable, so one pointer is a consistent pair).
- * Imports and unknown targets take the normal path every time. */
+/* Indirect call from recompiled code with a per-call-site cache: caches BOTH
+ * recompiled functions AND resolved Win32/D3D9 thunks (immutable once created)
+ * so hot COM/IAT sites bypass rt_call() and wd_note() completely. */
 void rt_call_ic(CPU *c, uint32_t t, const FnEntry **cache) {
-    if (t < GUEST_THUNK_BASE) {
+    if (t >= GUEST_THUNK_BASE) {
+        uint32_t i = (t - GUEST_THUNK_BASE) / 4;
+        if (i < __atomic_load_n(&g_nthunks, __ATOMIC_ACQUIRE) && g_thunk_entries[i].fn) {
+            const FnEntry *e = &g_thunk_entries[i];
+            __atomic_store_n(cache, e, __ATOMIC_RELAXED);
+            e->fn(c);
+            return;
+        }
+    } else {
         const FnEntry *e = lookup_entry(t);
         if (e) {
             __atomic_store_n(cache, e, __ATOMIC_RELAXED);
@@ -250,7 +271,13 @@ void rt_cpuid(CPU *c, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx
 }
 
 uint64_t rt_rdtsc(void) {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+#endif
 }

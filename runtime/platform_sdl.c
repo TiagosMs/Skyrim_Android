@@ -275,9 +275,9 @@ void platform_present_hook(void) {
     }
     script_events();
 #ifdef __ANDROID__
-    /* closed with the phone's Back key or its own button: follow it */
-    if (g_text_on) {
-        g_text_hidden_frames = SDL_IsScreenKeyboardShown(g_window) ? 0 : g_text_hidden_frames + 1;
+    /* closed with the phone's Back key or its own button: check every 15 frames (avoids per-frame JNI) */
+    if (g_text_on && (g_frames & 15) == 0) {
+        g_text_hidden_frames = SDL_IsScreenKeyboardShown(g_window) ? 0 : g_text_hidden_frames + 16;
         if (g_text_hidden_frames > 60) platform_text_input(1);
     }
 #endif
@@ -287,7 +287,7 @@ void platform_present_hook(void) {
      * always on, the phone's pad and touch overlay are XInput pads. */
     if (SKYRIM_ADDR_GAMEPAD_ENABLE) M8(SKYRIM_ADDR_GAMEPAD_ENABLE) = 1;
 #endif
-    if (g_frames % 300 == 0) LOG("frame %d", g_frames);
+    if (g_frames % 300 == 0) TRACE("frame %d", g_frames);
     {   /* canary: the main thread's static TLS pointer (TEB slot 0 +0x2C) */
         static uint32_t last;
         uint32_t v = M32(GUEST_TEB_BASE + 0x2C);

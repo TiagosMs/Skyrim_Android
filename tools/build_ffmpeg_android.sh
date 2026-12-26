@@ -31,6 +31,7 @@ cd "$WORK/build"
     --arch=aarch64 \
     --enable-cross-compile \
     --cc="$CC" \
+    --as="$CC" \
     --ar="$AR" \
     --nm="$NM" \
     --ranlib="$RANLIB" \
@@ -51,9 +52,10 @@ cd "$WORK/build"
     --disable-postproc \
     --disable-autodetect \
     --disable-iconv \
-    --disable-asm \
+    --enable-asm \
+    --enable-neon \
     --enable-decoder=wmav1,wmav2,wmapro \
-    --extra-cflags="-O2 -fPIC"
+    --extra-cflags="-O3 -march=armv8.2-a -mtune=cortex-a77 -fPIC -fvisibility=hidden"
 
 make -j"$(nproc)"
 make install-libs install-headers

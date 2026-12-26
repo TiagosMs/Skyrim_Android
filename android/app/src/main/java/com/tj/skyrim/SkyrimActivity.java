@@ -37,11 +37,23 @@ public class SkyrimActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         saveLastExit();
-        SharedPreferences prefs = getSharedPreferences("skyrim", MODE_PRIVATE);
+        SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
         DriverManager.applyDriverEnv(this,
                 prefs.getString("vulkan_driver", ""),
                 prefs.getBoolean("gpu_turbo", false));
         super.onCreate(savedInstanceState);
+        // On 90/120 Hz panels, hint 60 Hz display refresh when FPS limit is 60 (or VSync is on)
+        // to eliminate 3:2 frame-pacing judder on 90 Hz Snapdragon 865 screens.
+        try {
+            int fpsLimitIdx = prefs.getInt("fps_limit", 6);
+            boolean vsync = prefs.getBoolean("vsync", true);
+            if (fpsLimitIdx == 6 || (fpsLimitIdx == 0 && vsync)) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredRefreshRate = 60.0f;
+                getWindow().setAttributes(lp);
+            }
+        } catch (Throwable ignored) {
+        }
         if (BuildConfig.DUAL) startHudScreen();
     }
 

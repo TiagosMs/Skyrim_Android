@@ -19,6 +19,7 @@ static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_top = GUEST_HEAP_BASE + 8; /* first block header; payload 16-aligned */
 static uint32_t g_last_block = 0;
 static uint32_t g_bins[NBINS];
+static uint64_t g_bin_mask;
 
 #define BSIZE(b) (M32((b) + 4) & ~15u)
 #define BUSED(b) (M32((b) + 4) & F_USED)
@@ -37,7 +38,11 @@ static int bin_of(uint32_t sz) {
 static void unlink_free(uint32_t b) {
     uint32_t n = NEXTF(b), p = PREVF(b);
     if (p) NEXTF(p) = n;
-    else g_bins[bin_of(BSIZE(b))] = n;
+    else {
+        int k = bin_of(BSIZE(b));
+        g_bins[k] = n;
+        if (!n) g_bin_mask &= ~(1ull << k);
+    }
     if (n) PREVF(n) = p;
 }
 
@@ -47,6 +52,7 @@ static void link_free(uint32_t b) {
     PREVF(b) = 0;
     if (g_bins[k]) PREVF(g_bins[k]) = b;
     g_bins[k] = b;
+    g_bin_mask |= (1ull << k);
 }
 
 static void set_block(uint32_t b, uint32_t size, int used) {
@@ -60,7 +66,11 @@ uint32_t gmalloc(uint32_t n) {
     if (need < MINBLK) need = MINBLK;
     if (n > 0x7FFFFFFF) return 0;
     pthread_mutex_lock(&g_heap_lock);
-    for (int k = bin_of(need); k < NBINS; k++) {
+    int k0 = bin_of(need);
+    uint64_t avail = g_bin_mask & (~0ull << k0);
+    while (avail) {
+        int k = __builtin_ctzll(avail);
+        avail &= avail - 1;
         for (uint32_t b = g_bins[k]; b; b = NEXTF(b)) {
             uint32_t sz = BSIZE(b);
             if (sz < need) continue;
@@ -155,9 +165,9 @@ uint32_t gstrdup(const char *s) {
     return p;
 }
 
-/* ---- VirtualAlloc: 64 KiB granularity, first-fit over a region list ---- */
+/* ---- VirtualAlloc: 64 KiB granularity, sorted region list (O(R) fit) ---- */
 #define MAX_REGIONS 4096
-static struct { uint32_t base, size; } g_regions[MAX_REGIONS];
+static struct { uint32_t base, size; int freeing; } g_regions[MAX_REGIONS];
 static int g_nregions;
 static pthread_mutex_t g_va_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -167,37 +177,51 @@ uint32_t gvalloc(uint32_t addr, uint32_t size) {
     if (addr) {
         /* commit inside an existing reservation: already backed */
         for (int i = 0; i < g_nregions; i++)
-            if (addr >= g_regions[i].base && addr < g_regions[i].base + g_regions[i].size) {
+            if (!g_regions[i].freeing && addr >= g_regions[i].base && addr < g_regions[i].base + g_regions[i].size) {
                 pthread_mutex_unlock(&g_va_lock);
                 return addr;
             }
     }
     uint32_t cand = GUEST_VA_BASE;
-    for (;;) {
-        int clash = 0;
-        for (int i = 0; i < g_nregions; i++) {
-            uint32_t b = g_regions[i].base, e = b + g_regions[i].size;
-            if (cand < e && cand + size > b) { cand = e; clash = 1; }
-        }
-        if (!clash) break;
+    int ins = 0;
+    for (; ins < g_nregions; ins++) {
+        if ((uint64_t)cand + size <= g_regions[ins].base) break;
+        uint32_t e = g_regions[ins].base + g_regions[ins].size;
+        if (cand < e) cand = e;
     }
     if ((uint64_t)cand + size > GUEST_VA_END || g_nregions == MAX_REGIONS) {
         pthread_mutex_unlock(&g_va_lock);
         return 0;
     }
-    g_regions[g_nregions].base = cand;
-    g_regions[g_nregions].size = size;
+    if (ins < g_nregions)
+        memmove(&g_regions[ins + 1], &g_regions[ins], sizeof(g_regions[0]) * (size_t)(g_nregions - ins));
+    g_regions[ins].base = cand;
+    g_regions[ins].size = size;
+    g_regions[ins].freeing = 0;
     g_nregions++;
     pthread_mutex_unlock(&g_va_lock);
     return cand; /* pages are zero: never touched, or dropped by gvfree */
 }
 
 void gvfree(uint32_t addr) {
+    uint32_t sz = 0;
     pthread_mutex_lock(&g_va_lock);
     for (int i = 0; i < g_nregions; i++)
-        if (g_regions[i].base == addr) {
-            madvise(MEM + addr, g_regions[i].size, MADV_DONTNEED);
-            g_regions[i] = g_regions[--g_nregions];
+        if (g_regions[i].base == addr && !g_regions[i].freeing) {
+            g_regions[i].freeing = 1;
+            sz = g_regions[i].size;
+            break;
+        }
+    pthread_mutex_unlock(&g_va_lock);
+    if (!sz) return;
+    /* Run madvise outside g_va_lock so TLB shootdowns don't serialize concurrent allocs */
+    madvise(MEM + addr, sz, MADV_DONTNEED);
+    pthread_mutex_lock(&g_va_lock);
+    for (int i = 0; i < g_nregions; i++)
+        if (g_regions[i].base == addr && g_regions[i].freeing) {
+            if (i + 1 < g_nregions)
+                memmove(&g_regions[i], &g_regions[i + 1], sizeof(g_regions[0]) * (size_t)(g_nregions - i - 1));
+            g_nregions--;
             break;
         }
     pthread_mutex_unlock(&g_va_lock);

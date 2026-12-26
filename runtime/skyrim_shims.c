@@ -16,9 +16,9 @@
  * changes; Skyrim reads every setting with a separate call. */
 typedef struct { char *sec, *key, *val; } IniEnt;
 typedef struct IniFile {
+    char winpath[512];
     char path[1024];
-    time_t mtime;
-    off_t size;
+    int loaded;
     IniEnt *e;
     int n, cap;
     struct IniFile *next;
@@ -73,33 +73,26 @@ static void ini_parse(IniFile *f) {
 }
 
 static IniFile *ini_get(const char *winpath) {
-    char host[1024];
     if (!winpath) return NULL;
+    IniFile *f;
+    for (f = g_inis; f; f = f->next)
+        if (!strcasecmp(f->winpath, winpath)) return f;
+    char host[1024];
     /* a bare name means the Windows directory; treat it as the game dir */
     if (!strchr(winpath, '\\') && !strchr(winpath, '/')) {
-        char tmp[1024];
-        snprintf(tmp, sizeof tmp, "%s/%s", g_game_dir, winpath);
-        snprintf(host, sizeof host, "%s", tmp);
+        snprintf(host, sizeof host, "%s/%s", g_game_dir, winpath);
     } else {
         rt_host_path(winpath, host, sizeof host);
     }
-    IniFile *f;
-    for (f = g_inis; f; f = f->next) if (!strcmp(f->path, host)) break;
-    if (!f) {
-        f = calloc(1, sizeof *f);
-        snprintf(f->path, sizeof f->path, "%s", host);
-        f->mtime = -1;
-        f->next = g_inis;
-        g_inis = f;
-    }
+    for (f = g_inis; f; f = f->next) if (!strcmp(f->path, host)) return f;
+    f = calloc(1, sizeof *f);
+    snprintf(f->winpath, sizeof f->winpath, "%s", winpath);
+    snprintf(f->path, sizeof f->path, "%s", host);
+    f->next = g_inis;
+    g_inis = f;
     struct stat st;
-    if (stat(host, &st)) {
-        if (f->mtime != 0) { ini_free(f); f->mtime = 0; f->size = 0; }
-    } else if (st.st_mtime != f->mtime || st.st_size != f->size) {
-        f->mtime = st.st_mtime;
-        f->size = st.st_size;
-        ini_parse(f);
-    }
+    if (stat(host, &st) == 0) ini_parse(f);
+    f->loaded = 1;
     return f;
 }
 
@@ -190,8 +183,6 @@ static void ini_save(IniFile *f) {
     }
     fclose(fp);
     rename(tmp, f->path);
-    struct stat st;
-    if (!stat(f->path, &st)) { f->mtime = st.st_mtime; f->size = st.st_size; }
 }
 
 /* (app, key, value, file): key NULL deletes the section, value NULL the key. */
@@ -297,7 +288,7 @@ SHIM(GetDiskFreeSpaceExA) {
     }
     RET(1, 4);
 }
-SHIM(InterlockedExchangeAdd) { __atomic_thread_fence(__ATOMIC_SEQ_CST); uint32_t r_ = __atomic_fetch_add((uint32_t *)(MEM + ARG(0)), ARG(1), __ATOMIC_SEQ_CST); __atomic_thread_fence(__ATOMIC_SEQ_CST); RET(r_, 2); }
+SHIM(InterlockedExchangeAdd) { uint32_t r_ = __atomic_fetch_add((uint32_t *)(MEM + ARG(0)), ARG(1), __ATOMIC_SEQ_CST); RET(r_, 2); }
 SHIM(SuspendThread) { RET(0, 1); }
 SHIM(SetThreadIdealProcessor) { RET(0, 2); }
 /* (addr, MEMORY_BASIC_INFORMATION*, len) */

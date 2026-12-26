@@ -13,6 +13,7 @@ bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWO
              const std::function<HRESULT(D3DLOCKED_RECT *, const RECT *)> &lock, HRESULT *hr);
 bool bc_unlock(void *tex, uint32_t sub);
 bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -24,8 +25,25 @@ struct IfaceInfo { const char *name = nullptr; uint32_t vtbl = 0; };
 IfaceInfo g_ifaces[64];
 std::recursive_mutex g_lock;
 std::unordered_map<void *, uint32_t> g_host_to_guest;
-std::vector<void *> g_objs{nullptr};
+// Lock-free 2-level chunk table: chunks are allocated once and never moved,
+// turning com_host() (called 2.4-4.8M times/sec at 60 FPS) into a single load.
+constexpr uint32_t OBJ_CHUNK_BITS = 12;
+constexpr uint32_t OBJ_CHUNK_SIZE = 1u << OBJ_CHUNK_BITS;
+constexpr uint32_t OBJ_MAX_CHUNKS = 128;
+std::atomic<std::atomic<void *> *> g_obj_chunks[OBJ_MAX_CHUNKS];
+uint32_t g_obj_next = 1;
 std::vector<uint32_t> g_free_ids;
+
+inline void obj_set_locked(uint32_t id, void *host) {
+    uint32_t ci = id >> OBJ_CHUNK_BITS;
+    if (ci >= OBJ_MAX_CHUNKS) rt_fatal("too many guest COM objects");
+    auto *chunk = g_obj_chunks[ci].load(std::memory_order_relaxed);
+    if (!chunk) {
+        chunk = new std::atomic<void *>[OBJ_CHUNK_SIZE]();
+        g_obj_chunks[ci].store(chunk, std::memory_order_release);
+    }
+    chunk[id & (OBJ_CHUNK_SIZE - 1)].store(host, std::memory_order_release);
+}
 }
 
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
@@ -42,9 +60,11 @@ void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
 void *com_host(uint32_t g) {
     if (!g) return nullptr;
     uint32_t id = M32(g + 4);
-    std::lock_guard<std::recursive_mutex> l(g_lock);
-    if (id >= g_objs.size()) rt_fatal("bad guest COM object %08x", g);
-    return g_objs[id];
+    uint32_t ci = id >> OBJ_CHUNK_BITS;
+    if (__builtin_expect(ci >= OBJ_MAX_CHUNKS, 0)) rt_fatal("bad guest COM object %08x", g);
+    auto *chunk = g_obj_chunks[ci].load(std::memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) rt_fatal("bad guest COM object %08x", g);
+    return chunk[id & (OBJ_CHUNK_SIZE - 1)].load(std::memory_order_relaxed);
 }
 
 uint32_t com_wrap(void *host, int iface) {
@@ -56,14 +76,16 @@ uint32_t com_wrap(void *host, int iface) {
     // object of another type, the stale mapping must not be returned.
     if (it != g_host_to_guest.end()) {
         if ((int)M32(it->second + 8) == iface) return it->second;
-        g_objs[M32(it->second + 4)] = nullptr;
-        g_free_ids.push_back(M32(it->second + 4));
+        uint32_t old_id = M32(it->second + 4);
+        obj_set_locked(old_id, nullptr);
+        g_free_ids.push_back(old_id);
         M32(it->second) = 0xDEAD0000u;
         g_host_to_guest.erase(it);
     }
     uint32_t id;
-    if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); g_objs[id] = host; }
-    else { id = (uint32_t)g_objs.size(); g_objs.push_back(host); }
+    if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
+    else { id = g_obj_next++; }
+    obj_set_locked(id, host);
     uint32_t g = gmalloc(16);
     M32(g) = g_ifaces[iface].vtbl;
     M32(g + 4) = id;
@@ -76,11 +98,11 @@ uint32_t com_wrap(void *host, int iface) {
 static void com_forget(uint32_t g) {
     std::lock_guard<std::recursive_mutex> l(g_lock);
     uint32_t id = M32(g + 4);
-    void *h = g_objs[id];
+    void *h = com_host(g);
     shadow_forget(h);
     bc_forget(h);
     g_host_to_guest.erase(h);
-    g_objs[id] = nullptr;
+    obj_set_locked(id, nullptr);
     g_free_ids.push_back(id);
     M32(g) = 0xDEAD0000u;
     gfree(g);
@@ -156,6 +178,7 @@ static void pp_from_guest(uint32_t g, D3DPRESENT_PARAMETERS *pp) {
     pp->Flags = M32(g + 44);
     pp->FullScreen_RefreshRateInHz = 0;
     pp->PresentationInterval = M32(g + 52);
+#ifndef GAME_SKYRIM
     // The VSync menu item controls the touch overlay instead (touch.cpp).
     // Phones always present with vsync; desktop test runs never wait for it.
     if (touch_available())
@@ -163,6 +186,7 @@ static void pp_from_guest(uint32_t g, D3DPRESENT_PARAMETERS *pp) {
         pp->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
 #else
         pp->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+#endif
 #endif
     if (pp->BackBufferFormat == D3DFMT_UNKNOWN) pp->BackBufferFormat = D3DFMT_X8R8G8B8;
 }
@@ -665,7 +689,11 @@ void lock_rect_common(CPU *c, void *obj, uint32_t sub, const D3DSURFACE_DESC &de
                       std::function<void(const uint8_t *)> upload = nullptr) {
     if (FAILED(hr)) { M32(out) = 0; M32(out + 4) = 0; return; }
     if (desc.Pool != D3DPOOL_SYSTEMMEM || r) upload = nullptr;
-    uint32_t g = shadow_begin(obj, sub, lr.pBits, rect_bytes(desc, r, lr.Pitch), flags, upload);
+    // Full-mip write upload on D3DPOOL_MANAGED overwrites every pixel; skip pointless readback memcpy.
+    DWORD sflags = flags;
+    if (desc.Pool == D3DPOOL_MANAGED && !r && !(flags & D3DLOCK_READONLY))
+        sflags |= D3DLOCK_DISCARD;
+    uint32_t g = shadow_begin(obj, sub, lr.pBits, rect_bytes(desc, r, lr.Pitch), sflags, upload);
     M32(out) = (uint32_t)lr.Pitch;
     M32(out + 4) = g;
 }
@@ -681,16 +709,20 @@ void B_IDirect3DSurface9_LockRect(CPU *c) {
         bc_lock(bt, bsub, desc.Width, desc.Height, r, ARG(3), ARG(1),
                 [&](D3DLOCKED_RECT *l, const RECT *rr) { return s->LockRect(l, rr, ARG(3)); }, &hr))
         RET(hr, 4);
-    D3DLOCKED_RECT lr;
+    D3DLOCKED_RECT lr{};
     hr = s->LockRect(&lr, r, ARG(3));
-    size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
-    lock_rect_common(c, s, 0, desc, hr, lr, r, ARG(3), ARG(1), [s, bytes](const uint8_t *src) {
-        D3DLOCKED_RECT l2;
-        if (SUCCEEDED(s->LockRect(&l2, nullptr, 0))) {
-            memcpy(l2.pBits, src, bytes);
-            s->UnlockRect();
-        }
-    });
+    std::function<void(const uint8_t *)> up;
+    if (SUCCEEDED(hr) && desc.Pool == D3DPOOL_SYSTEMMEM && !r) {
+        size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
+        up = [s, bytes](const uint8_t *src) {
+            D3DLOCKED_RECT l2;
+            if (SUCCEEDED(s->LockRect(&l2, nullptr, 0))) {
+                memcpy(l2.pBits, src, bytes);
+                s->UnlockRect();
+            }
+        };
+    }
+    lock_rect_common(c, s, 0, desc, hr, lr, r, ARG(3), ARG(1), std::move(up));
     RET(hr, 4);
 }
 
@@ -712,16 +744,20 @@ void B_IDirect3DTexture9_LockRect(CPU *c) {
     if (bc_lock(t, level, desc.Width, desc.Height, r, ARG(4), ARG(2),
                 [&](D3DLOCKED_RECT *l, const RECT *rr) { return t->LockRect(level, l, rr, ARG(4)); }, &hr))
         RET(hr, 5);
-    D3DLOCKED_RECT lr;
+    D3DLOCKED_RECT lr{};
     hr = t->LockRect(level, &lr, r, ARG(4));
-    size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
-    lock_rect_common(c, t, level, desc, hr, lr, r, ARG(4), ARG(2), [t, level, bytes](const uint8_t *src) {
-        D3DLOCKED_RECT l2;
-        if (SUCCEEDED(t->LockRect(level, &l2, nullptr, 0))) {
-            memcpy(l2.pBits, src, bytes);
-            t->UnlockRect(level);
-        }
-    });
+    std::function<void(const uint8_t *)> up;
+    if (SUCCEEDED(hr) && desc.Pool == D3DPOOL_SYSTEMMEM && !r) {
+        size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
+        up = [t, level, bytes](const uint8_t *src) {
+            D3DLOCKED_RECT l2;
+            if (SUCCEEDED(t->LockRect(level, &l2, nullptr, 0))) {
+                memcpy(l2.pBits, src, bytes);
+                t->UnlockRect(level);
+            }
+        };
+    }
+    lock_rect_common(c, t, level, desc, hr, lr, r, ARG(4), ARG(2), std::move(up));
     RET(hr, 5);
 }
 
@@ -811,7 +847,14 @@ static void buffer_lock(CPU *c) {
     void *p = nullptr;
     HRESULT hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr) || !p) { M32(ARG(3)) = 0; RET(hr, 5); }
-    M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
+    // Static full-buffer write-only uploads (world/NIF geometry) don't need a permanent
+    // g_bufmirror copy in the 1 GiB guest heap: use a transient shadow freed on Unlock.
+    if (!(desc.Usage & D3DUSAGE_DYNAMIC) && (desc.Usage & D3DUSAGE_WRITEONLY) &&
+        !(flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY)) && off == 0 && size == desc.Size) {
+        M32(ARG(3)) = shadow_begin(b, 0, p, size, flags | D3DLOCK_DISCARD);
+    } else {
+        M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
+    }
     RET(hr, 5);
 }
 

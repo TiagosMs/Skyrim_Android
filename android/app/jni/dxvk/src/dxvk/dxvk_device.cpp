@@ -1,5 +1,6 @@
 #include "dxvk_device.h"
 #include "dxvk_instance.h"
+#include <cstring>
 
 namespace dxvk {
 
@@ -25,17 +26,22 @@ namespace dxvk {
     m_submissionQueue   (this) {
     g_dxvkDepthClamp = features.core.features.depthClamp;
     {
-      VkFormatProperties fp = adapter->formatProperties(VK_FORMAT_R8G8B8A8_USCALED);
+      VkFormatProperties fp  = adapter->formatProperties(VK_FORMAT_R8G8B8A8_USCALED);
+      VkFormatProperties fp2 = adapter->formatProperties(VK_FORMAT_R16G16B16A16_SSCALED);
       const char* force = std::getenv("LB_NOSCALED");
-      g_dxvkUbyte4AsUint = !(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)
-                        || (force && *force == '1');
+      bool hwScaled = (fp.bufferFeatures  & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)
+                   && (fp2.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+      g_dxvkUbyte4AsUint = !hwScaled || (force && *force == '1');
 #ifdef __ANDROID__
-      // Mobile drivers are unreliable with scaled formats; the UINT path is exact everywhere.
-      g_dxvkUbyte4AsUint = true;
+      // Only force the UINT/UNORM workaround on proprietary Qualcomm/mobile drivers;
+      // Mesa Turnip natively handles USCALED/SSCALED vertex fetch on Adreno 6xx/7xx.
+      bool isTurnip = std::strstr(adapter->deviceProperties().deviceName, "Turnip") != nullptr;
+      if (!isTurnip)
+        g_dxvkUbyte4AsUint = true;
 #endif
       Logger::info(str::format("Port: USCALED vertex fetch ",
-        (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) ? "supported" : "NOT supported",
-        g_dxvkUbyte4AsUint ? ", UBYTE4/SHORT fetched normalized + rescaled" : ""));
+        hwScaled ? "supported" : "NOT supported",
+        g_dxvkUbyte4AsUint ? ", UBYTE4/SHORT fetched normalized + rescaled" : ", native Turnip HW scaled fetch"));
     }
     auto queueFamilies = m_adapter->findQueueFamilies();
     m_queues.graphics = getQueue(queueFamilies.graphics, 0);

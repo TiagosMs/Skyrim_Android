@@ -87,16 +87,23 @@ typedef struct {
     volatile int stop;
 } GTimer;
 
+#define MAX_TIMERS 64
+static GTimer *g_timers[MAX_TIMERS];
+static pthread_mutex_t g_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void *timer_main(void *arg) {
     GTimer *t = arg;
-    CPU *c = rt_new_cpu();
-    rt_thread_init(c);
+    int event_only = (t->flags & 0x30) != 0;
+    CPU *c = NULL;
+    if (!event_only) {
+        c = rt_new_cpu();
+        rt_thread_init(c);
+    }
+    { extern void rt_pin_background_thread(void); rt_pin_background_thread(); }
     do {
         usleep(t->delay * 1000);
         if (t->stop) break;
-        if (t->flags & 0x30) {
-            /* TIME_CALLBACK_EVENT_SET / _PULSE: cb is an event handle. A pulse
-             * is approximated by a set; the waiter's wait resets it. */
+        if (event_only) {
             extern void k32_set_event(uint32_t h);
             k32_set_event(t->cb);
         } else {
@@ -104,17 +111,20 @@ static void *timer_main(void *arg) {
             rt_invoke(c, t->cb, 5, args);
         }
     } while (t->flags & 1); /* TIME_PERIODIC */
-    extern void rt_thread_exit(CPU *c);
-    rt_thread_exit(c);
+    pthread_mutex_lock(&g_timer_lock);
+    if (t->id < MAX_TIMERS && g_timers[t->id] == t) g_timers[t->id] = NULL;
+    pthread_mutex_unlock(&g_timer_lock);
+    if (c) {
+        extern void rt_thread_exit(CPU *c);
+        rt_thread_exit(c);
+    }
     free(t);
     return NULL;
 }
 
-#define MAX_TIMERS 64
-static GTimer *g_timers[MAX_TIMERS];
-
 SHIM(timeSetEvent) {
     /* (delay, resolution, callback, user, flags) */
+    pthread_mutex_lock(&g_timer_lock);
     for (uint32_t i = 1; i < MAX_TIMERS; i++)
         if (!g_timers[i]) {
             GTimer *t = calloc(1, sizeof *t);
@@ -124,17 +134,21 @@ SHIM(timeSetEvent) {
             t->user = ARG(3);
             t->flags = ARG(4);
             g_timers[i] = t;
+            pthread_mutex_unlock(&g_timer_lock);
             pthread_t pt;
             pthread_create(&pt, NULL, timer_main, t);
             pthread_detach(pt);
-            LOG("timeSetEvent %ums cb=%08x flags=%x", t->delay, t->cb, t->flags);
+            TRACE("timeSetEvent %ums cb=%08x flags=%x", t->delay, t->cb, t->flags);
             RET(i, 5);
         }
+    pthread_mutex_unlock(&g_timer_lock);
     RET(0, 5);
 }
 SHIM(timeKillEvent) {
     uint32_t i = ARG(0);
+    pthread_mutex_lock(&g_timer_lock);
     if (i < MAX_TIMERS && g_timers[i]) { g_timers[i]->stop = 1; g_timers[i] = NULL; }
+    pthread_mutex_unlock(&g_timer_lock);
     RET(0, 1);
 }
 

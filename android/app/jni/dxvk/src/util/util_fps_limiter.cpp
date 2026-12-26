@@ -59,8 +59,11 @@ namespace dxvk {
 
     // If the swap chain is known to have vsync enabled and the
     // refresh rate is similar to the target frame rate, disable
-    // the limiter so it does not screw up frame times
-    if (vsyncEnabled && !m_envOverride
+    // the limiter so it does not screw up frame times (avoids 60->30 FIFO phase drift).
+    if (vsyncEnabled
+#ifndef __ANDROID__
+     && !m_envOverride
+#endif
      && m_refreshInterval * 100 > m_targetInterval * 97)
       return;
 
@@ -102,8 +105,10 @@ namespace dxvk {
     // since sleeping is highly inaccurate and inconsistent.
     NtTimerDuration sleepThreshold = m_sleepThreshold;
 
+#ifndef __ANDROID__
     if (m_sleepGranularity != NtTimerDuration::zero())
       sleepThreshold += duration / 6;
+#endif
 
     NtTimerDuration remaining = duration;
     TimePoint t1 = t0;
@@ -163,11 +168,18 @@ namespace dxvk {
     } else
 #endif
     {
+#ifdef __ANDROID__
+      // Android Linux timers wake within ~200-400 us; keep busy-wait under 0.5 ms
+      // so Snapdragon big cores do not burn 4-6.8 ms/frame spinning at 100% CPU.
+      m_sleepGranularity = NtTimerDuration(1250);
+      m_sleepThreshold = NtTimerDuration(5000);
+#else
       // Assume 1ms sleep granularity by default
       m_sleepGranularity = NtTimerDuration(10000);
+      m_sleepThreshold = 4 * m_sleepGranularity;
+#endif
     }
 
-    m_sleepThreshold = 4 * m_sleepGranularity;
     m_lastFrame = dxvk::high_resolution_clock::now();
     m_initialized = true;
   }

@@ -1,6 +1,10 @@
 #include "dxvk_device.h"
 #include "dxvk_pipemanager.h"
 #include "dxvk_state_cache.h"
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <sys/resource.h>
+#endif
 
 namespace dxvk {
 
@@ -188,7 +192,10 @@ namespace dxvk {
     // Use half the available CPU cores for pipeline compilation
     uint32_t numCpuCores = dxvk::thread::hardware_concurrency();
     uint32_t numWorkers  = ((std::max(1u, numCpuCores) - 1) * 5) / 7;
-
+#ifdef __ANDROID__
+    // Cap to 3 compiler workers on Android so they fit neatly on Little A55 cores
+    if (numWorkers > 3) numWorkers = 3;
+#endif
     if (numWorkers <  1) numWorkers =  1;
     if (numWorkers > 32) numWorkers = 32;
 
@@ -927,6 +934,11 @@ namespace dxvk {
 
   void DxvkStateCache::workerFunc() {
     env::setThreadName("dxvk-shader");
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, 0, 19);
+    if (auto pinBg = reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT, "rt_pin_background_thread")))
+      pinBg();
+#endif
 
     while (!m_stopThreads.load()) {
       WorkerItem item;
@@ -958,6 +970,11 @@ namespace dxvk {
 
   void DxvkStateCache::writerFunc() {
     env::setThreadName("dxvk-writer");
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, 0, 19);
+    if (auto pinBg = reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT, "rt_pin_background_thread")))
+      pinBg();
+#endif
 
     std::ofstream file;
 

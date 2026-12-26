@@ -30,10 +30,11 @@ bool is_dxt(uint32_t f) {
 
 uint32_t block_bytes(D3DFORMAT f) { return f == D3DFMT_DXT1 ? 8 : 16; }
 
-void rgb565(uint16_t v, uint8_t *o) {
-    o[0] = (uint8_t)(((v >> 11) & 31) * 255 / 31);
-    o[1] = (uint8_t)(((v >> 5) & 63) * 255 / 63);
-    o[2] = (uint8_t)((v & 31) * 255 / 31);
+static inline void rgb565(uint16_t v, uint8_t *o) {
+    uint32_t r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+    o[0] = (uint8_t)((r << 3) | (r >> 2));
+    o[1] = (uint8_t)((g << 2) | (g >> 4));
+    o[2] = (uint8_t)((b << 3) | (b >> 2));
 }
 
 // Decodes one 4x4 block into BGRA rows of `out` (pitch in bytes), clipped to w x h.
@@ -79,7 +80,7 @@ void decode_block(D3DFORMAT f, const uint8_t *b, uint8_t *out, int pitch, int w,
             row[4 * x + 0] = cc[2];
             row[4 * x + 1] = cc[1];
             row[4 * x + 2] = cc[0];
-            row[4 * x + 3] = (uint8_t)(cc[3] * alpha[i] / 255);
+            row[4 * x + 3] = (uint8_t)((cc[3] * alpha[i] + 128) * 257 >> 16);
         }
     }
 }
@@ -120,6 +121,7 @@ static bool bc_emulating_dev(IDirect3DDevice9 *d) {
 }
 
 void bc_forget(void *obj) {
+    if (!g_emulate) return;
     std::lock_guard<std::mutex> l(g_bc_lock);
     if (g_tex.erase(obj)) {
         for (auto it = g_levels.begin(); it != g_levels.end();) {
@@ -186,6 +188,7 @@ void B_IDirect3DDevice9_CreateCubeTexture(CPU *c) {
 }
 
 static D3DFORMAT bc_format(void *tex) {
+    if (!g_emulate) return D3DFMT_UNKNOWN;
     std::lock_guard<std::mutex> l(g_bc_lock);
     auto it = g_tex.find(tex);
     return it == g_tex.end() ? D3DFMT_UNKNOWN : it->second.fmt;
@@ -223,7 +226,7 @@ void B_IDirect3DSurface9_GetDesc(CPU *c) {
     D3DSURFACE_DESC d;
     HRESULT hr = s->GetDesc(&d);
     D3DFORMAT f = D3DFMT_UNKNOWN;
-    {
+    if (g_emulate) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         auto it = g_surf.find(s);
         if (it != g_surf.end()) { auto t = g_tex.find(it->second.tex); if (t != g_tex.end()) f = t->second.fmt; }
@@ -261,6 +264,7 @@ void B_IDirect3DCubeTexture9_GetCubeMapSurface(CPU *c) {
 // `lock` locks the host rect. Returns false if the object is not emulated.
 bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWORD flags, uint32_t out,
              const std::function<HRESULT(D3DLOCKED_RECT *, const RECT *)> &lock, HRESULT *hr) {
+    if (!g_emulate) return false;
     D3DFORMAT f = bc_format(tex);
     if (!f) return false;
     RECT rr = r ? *r : RECT{0, 0, (LONG)w, (LONG)h};
@@ -288,6 +292,7 @@ bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWO
 }
 
 bool bc_unlock(void *tex, uint32_t sub) {
+    if (!g_emulate) return false;
     D3DFORMAT f = bc_format(tex);
     if (!f) return false;
     std::lock_guard<std::mutex> l(g_bc_lock);
@@ -301,6 +306,7 @@ bool bc_unlock(void *tex, uint32_t sub) {
 
 // A level surface of an emulated texture: route to its texture's level.
 bool bc_surface_target(void *surf, void **tex, uint32_t *sub) {
+    if (!g_emulate) return false;
     std::lock_guard<std::mutex> l(g_bc_lock);
     auto it = g_surf.find(surf);
     if (it == g_surf.end()) return false;

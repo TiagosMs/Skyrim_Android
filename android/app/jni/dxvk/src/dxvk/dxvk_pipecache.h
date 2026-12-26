@@ -32,6 +32,8 @@ namespace dxvk {
     VkPipelineCache handle() const {
       return m_handle;
     }
+
+    void saveToDisk() const;
     
   private:
     

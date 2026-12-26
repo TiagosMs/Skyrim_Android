@@ -174,8 +174,8 @@ void input_handle_event(const SDL_Event *e) {
 }
 
 static void apply_deadzone(int16_t *x, int16_t *y) {
-    if (g_deadzone_pct <= 0) return;
-    float fx = *x / 32767.0f, fy = *y / 32767.0f;
+    if (g_deadzone_pct <= 0 || (*x == 0 && *y == 0)) return;
+    float fx = *x * (1.0f / 32767.0f), fy = *y * (1.0f / 32767.0f);
     float mag = sqrtf(fx * fx + fy * fy);
     float dz = g_deadzone_pct / 100.0f;
     if (mag <= dz) { *x = 0; *y = 0; return; }
@@ -302,9 +302,16 @@ SHIM(XInputSetState) {
     uint32_t i = ARG(0);
     if (!connected(i)) RET(1167, 2);
     if (g_rumble_on && i < 4) {
+        static uint16_t s_lo[4], s_hi[4];
+        static uint32_t s_ms[4];
         uint16_t lo = M16(ARG(1)), hi = M16(ARG(1) + 2);
-        if (g_pads[i].gc) SDL_GameControllerRumble(g_pads[i].gc, lo, hi, 250);
-        else if (g_pads[i].joy) SDL_JoystickRumble(g_pads[i].joy, lo, hi, 250);
+        uint32_t now = SDL_GetTicks();
+        /* Deduplicate & rate-limit rumble HID/JNI writes (prevents per-frame USB/BT stalls) */
+        if (lo != s_lo[i] || hi != s_hi[i] || (lo | hi) && (now - s_ms[i] >= 100u)) {
+            s_lo[i] = lo; s_hi[i] = hi; s_ms[i] = now;
+            if (g_pads[i].gc) SDL_GameControllerRumble(g_pads[i].gc, lo, hi, 250);
+            else if (g_pads[i].joy) SDL_JoystickRumble(g_pads[i].joy, lo, hi, 250);
+        }
     }
     RET(0, 2);
 }

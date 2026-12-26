@@ -112,6 +112,8 @@ SHIM(PeekMessageA) {
         g_quit = 2;
         RET(1, 5);
     }
+    if (__atomic_load_n(&g_qhead, __ATOMIC_RELAXED) == __atomic_load_n(&g_qtail, __ATOMIC_RELAXED))
+        RET(0, 5);
     int got = 0;
     QMsg q;
     pthread_mutex_lock(&g_qlock);

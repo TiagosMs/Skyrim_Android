@@ -290,7 +290,7 @@ class Lifter:
         if mn == "xchg" and any(op.type == x86.X86_OP_MEM for op in ops):
             m, r = (ops[0], ops[1]) if ops[0].type == x86.X86_OP_MEM else (ops[1], ops[0])
             T = UT[m.size]
-            e("{ %s o_ = __atomic_exchange_n((%s *)(MEM + %s), (%s)%s, __ATOMIC_SEQ_CST); %s }" % (
+            e("{ %s o_ = __atomic_exchange_n((%s *)(mem_ + %s), (%s)%s, __ATOMIC_SEQ_CST); %s }" % (
                 T, T, self.addr(i, m), T, self.get(i, r), self.set(i, r, "o_")))
             return o
         if locked and mn in ("bts", "btr", "btc") and ops[0].type == x86.X86_OP_MEM:
@@ -302,7 +302,7 @@ class Lifter:
                 w, bb = "(%s)" % a, "%d" % (ops[1].imm & 31)
             fn = {"bts": "__atomic_fetch_or", "btr": "__atomic_fetch_and", "btc": "__atomic_fetch_xor"}[mn]
             mask = ("~(1u << %s)" if mn == "btr" else "(1u << %s)") % bb
-            e("{ uint32_t w_ = %s; uint32_t o_ = %s((uint32_t *)(MEM + w_), %s, __ATOMIC_SEQ_CST); "
+            e("{ uint32_t w_ = %s; uint32_t o_ = %s((uint32_t *)(mem_ + w_), %s, __ATOMIC_SEQ_CST); "
               "f.cf = (o_ >> %s) & 1; }" % (w, fn, mask, bb))
             return o
         if locked and not getattr(self, "_lk", False) and ops and ops[0].type == x86.X86_OP_MEM and \
@@ -315,8 +315,8 @@ class Lifter:
             finally:
                 self._lk = False
             e("{ uint32_t la_ = %s; %s old_, new_; Flags f0_ = f; do { f = f0_; "
-              "old_ = __atomic_load_n((%s *)(MEM + la_), __ATOMIC_SEQ_CST); new_ = old_; %s } "
-              "while (!__atomic_compare_exchange_n((%s *)(MEM + la_), &old_, new_, 0, __ATOMIC_SEQ_CST, "
+              "old_ = __atomic_load_n((%s *)(mem_ + la_), __ATOMIC_SEQ_CST); new_ = old_; %s } "
+              "while (!__atomic_compare_exchange_n((%s *)(mem_ + la_), &old_, new_, 0, __ATOMIC_SEQ_CST, "
               "__ATOMIC_SEQ_CST)); }" % (la, T, T, " ".join(body), T))
             return o
 
@@ -446,14 +446,14 @@ class Lifter:
         elif mn == "bswap":
             e(self.set(i, ops[0], "__builtin_bswap32(%s)" % self.get(i, ops[0])))
         elif mn == "pause":
-            pass
+            e("PAUSE_HINT();")
         elif mn == "cmpxchg":
             n, T = BITS[ops[0].size], UT[ops[0].size]
             acc = {1: "al", 2: "ax", 4: "eax"}[ops[0].size]
             src = self.get(i, ops[1])
             if ops[0].type == x86.X86_OP_MEM:
                 # atomic on the host too (Skyrim's spinlocks / lock-free lists)
-                e("{ %s exp_ = (%s)%s; __atomic_compare_exchange_n((%s *)(MEM + %s), &exp_, (%s)%s, 0, "
+                e("{ %s exp_ = (%s)%s; __atomic_compare_exchange_n((%s *)(mem_ + %s), &exp_, (%s)%s, 0, "
                   "__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)sub%d((%s)%s, exp_, &f); if (!f.zf) { %s } }" % (
                       T, T, self.reg_get(acc), T, self.addr(i, ops[0]), T, src, n, T, self.reg_get(acc),
                       self.reg_set(acc, "exp_")))
@@ -465,14 +465,14 @@ class Lifter:
             n, T = BITS[ops[0].size], UT[ops[0].size]
             s = self.get(i, ops[1])
             if ops[0].type == x86.X86_OP_MEM:
-                e("{ %s s_ = %s; %s o_ = __atomic_fetch_add((%s *)(MEM + %s), s_, __ATOMIC_SEQ_CST); "
+                e("{ %s s_ = %s; %s o_ = __atomic_fetch_add((%s *)(mem_ + %s), s_, __ATOMIC_SEQ_CST); "
                   "(void)add%d(o_, s_, &f); %s }" % (T, s, T, T, self.addr(i, ops[0]), n, self.set(i, ops[1], "o_")))
             else:
                 e("{ %s d_ = %s, s_ = %s; %s r_ = add%d(d_, s_, &f); %s %s }" % (
                     T, self.get(i, ops[0]), s, T, n, self.set(i, ops[1], "d_"), self.set(i, ops[0], "r_")))
         elif mn == "cmpxchg8b":
             e("{ uint64_t exp_ = ((uint64_t)edx << 32) | eax, des_ = ((uint64_t)ecx << 32) | ebx; "
-              "if (__atomic_compare_exchange_n((uint64_t *)(MEM + %s), &exp_, des_, 0, __ATOMIC_SEQ_CST, "
+              "if (__atomic_compare_exchange_n((uint64_t *)(mem_ + %s), &exp_, des_, 0, __ATOMIC_SEQ_CST, "
               "__ATOMIC_SEQ_CST)) f.zf = 1; else { f.zf = 0; eax = (uint32_t)exp_; edx = (uint32_t)(exp_ >> 32); } }"
               % self.addr(i, ops[0]))
         elif mn == "pslldq":
@@ -587,7 +587,16 @@ class Lifter:
             return [body]
         if kind in ("movs", "stos") and rep == "rep":
             if kind == "movs" and size == 4:
-                return ["if (!c->df) { rt_movsd(ecx, edi, esi); edi += ecx * 4; esi += ecx * 4; ecx = 0; } "
+                return ["if (!c->df) { rt_movsd(mem_, ecx, edi, esi); edi += ecx * 4; esi += ecx * 4; ecx = 0; } "
+                        "else while (ecx) { %s ecx--; }" % body]
+            if kind == "movs" and size == 1:
+                return ["if (!c->df) { rt_movsb(mem_, ecx, edi, esi); edi += ecx; esi += ecx; ecx = 0; } "
+                        "else while (ecx) { %s ecx--; }" % body]
+            if kind == "stos" and size == 1:
+                return ["if (!c->df) { if (ecx) { memset(mem_ + edi, (uint8_t)eax, ecx); edi += ecx; ecx = 0; } } "
+                        "else while (ecx) { %s ecx--; }" % body]
+            if kind == "stos" and size == 4:
+                return ["if (!c->df) { rt_stosd(mem_, ecx, edi, eax); edi += ecx * 4; ecx = 0; } "
                         "else while (ecx) { %s ecx--; }" % body]
             return ["while (ecx) { %s ecx--; }" % body]
         if rep in ("repe", "repz", "rep"):
@@ -852,7 +861,7 @@ class Lifter:
         if mn in ("prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "sfence", "lfence", "mfence"):
             return []
         if mn == "movntps":
-            return ["memcpy(MEM + %s, &%s, 16);" % (self.addr(i, ops[0]), self.xmm(i, ops[1]))]
+            return ["memcpy(mem_ + %s, &%s, 16);" % (self.addr(i, ops[0]), self.xmm(i, ops[1]))]
         if mn == "bsr" or mn == "bsf":
             v = self.get(i, ops[1])
             fn = "31 - __builtin_clz" if mn == "bsr" else "__builtin_ctz"
@@ -862,13 +871,13 @@ class Lifter:
         def src128(op):
             if isx(op):
                 return self.xmm(i, op)
-            return "(*(Xmm *)(MEM + %s))" % self.addr(i, op)
+            return "(*(XmmU *)(mem_ + %s))" % self.addr(i, op)
 
         if mn in ("movaps", "movapd", "movdqa", "movups", "movupd", "movdqu"):
             if isx(ops[0]):
                 e("%s = %s;" % (self.xmm(i, ops[0]), src128(ops[1])))
             else:
-                e("memcpy(MEM + %s, &%s, 16);" % (self.addr(i, ops[0]), self.xmm(i, ops[1])))
+                e("memcpy(mem_ + %s, &%s, 16);" % (self.addr(i, ops[0]), self.xmm(i, ops[1])))
         elif mn in ("movsd", "movq", "movlpd", "movlps") and len(ops) == 2:
             zero = mn in ("movsd", "movq")
             if isx(ops[0]) and isx(ops[1]):
@@ -1056,7 +1065,6 @@ class Lifter:
             if kind[0] == "s":
                 n = 1
             if kind[0] == "s" and not isx(ops[1]):
-                src = "(*(Xmm *)(MEM + %s))" % self.addr(i, ops[1])
                 src = "({ Xmm t_ = {0}; t_.%s[0] = MF%d(%s); t_; })" % (fld, 64 if fld == "d" else 32,
                                                                        self.addr(i, ops[1]))
             else:
@@ -1117,23 +1125,52 @@ class Lifter:
     def emit(self):
         o = self.out
         # A function replaced by host code keeps its guest body as f_X_guest.
-        o.append("void f_%X%s(CPU *c) {" % (self.f, "_guest" if self.f in HOST_OVERRIDES.get(MOD, ()) else ""))
+        o.append("void f_%X%s(CPU * restrict c) {" % (self.f, "_guest" if self.f in HOST_OVERRIDES.get(MOD, ()) else ""))
+        o.append("    uint8_t * const mem_ = rt_mem_base();")
         o.append("    uint32_t eax = c->r[0], ecx = c->r[1], edx = c->r[2], ebx = c->r[3], "
                  "esp = c->r[4], ebp = c->r[5], esi = c->r[6], edi = c->r[7];")
         o.append("    Flags f = {0};")
         o.append("    uint32_t jt_ = 0;")
-        o.append("    (void)f; (void)jt_;")
+        o.append("    (void)mem_; (void)f; (void)jt_;")
         order = sorted(self.blocks)
         if order[0][0] != self.f:
             o.append("    goto L_%X;" % self.f)
         head = img[self.f - BASE:self.f - BASE + 5]
         frame = head[:3] == b"\x55\x8b\xec" or head == b"\x8b\xff\x55\x8b\xec"  # optional hot-patch mov edi, edi
         self.frame = frame
-        for bi, (a, b) in enumerate(order):
-            o.append("L_%X:" % a)
+
+        # Decode all blocks once and detect backward-branch loop headers so
+        # non-volatile TL*/TS* accesses still observe cross-thread updates in spin loops.
+        decoded = []
+        loop_headers = set()
+        for a, b in order:
             insns = decode_block(a, b)
             if not insns or insns[-1].address + insns[-1].size != b:
                 raise Unsupported("decode %X" % a)
+            decoded.append((a, b, insns))
+            for i in insns:
+                mn = i.mnemonic
+                if mn in ("loop", "jecxz") or x86.X86_GRP_JUMP in i.groups:
+                    op0 = i.operands[0] if i.operands else None
+                    if op0 and op0.type == x86.X86_OP_IMM:
+                        t = op0.imm & 0xFFFFFFFF
+                        if t in self.block_starts and t <= i.address:
+                            loop_headers.add(t)
+                    elif mn == "jmp":
+                        if i.address in jump_tables:
+                            for t in jump_tables[i.address]:
+                                if t in self.block_starts and t <= i.address:
+                                    loop_headers.add(t)
+                        elif not (op0 and op0.type == x86.X86_OP_MEM and not op0.mem.base and
+                                  not op0.mem.index and (op0.mem.disp & 0xFFFFFFFF) in iat):
+                            for bs in self.block_starts:
+                                if bs <= i.address:
+                                    loop_headers.add(bs)
+
+        for bi, (a, b, insns) in enumerate(decoded):
+            o.append("L_%X:" % a)
+            if a in loop_headers:
+                o.append("    LOOP_BARRIER();")
             ld_pending = False
             for i in insns:
                 last = i is insns[-1]
@@ -1176,11 +1213,36 @@ class Lifter:
         if mn == "call":
             direct = op.type == x86.X86_OP_IMM
             tgt = (op.imm if direct else op.mem.disp) & 0xFFFFFFFF
-            if (direct or (op.type == x86.X86_OP_MEM and not op.mem.base and not op.mem.index)) and \
-                    import_via(tgt).endswith("!_setjmp3"):
-                # setjmp must run in this C frame so a later longjmp can return here
-                return ["{ esp -= 4; M32(esp) = 0x%Xu; %s if (setjmp(*rt_setjmp_slot(c, M32(esp + 4)))) { %s } "
-                        "else { rt_setjmp3(c); %s } }" % (nxt, SPILL, RELOAD, RELOAD)]
+            if direct or (op.type == x86.X86_OP_MEM and not op.mem.base and not op.mem.index):
+                imp = import_via(tgt)
+                if imp:
+                    if imp.endswith("!_setjmp3"):
+                        # setjmp must run in this C frame so a later longjmp can return here
+                        return ["{ esp -= 4; M32(esp) = 0x%Xu; %s if (setjmp(*rt_setjmp_slot(c, M32(esp + 4)))) { %s } "
+                                "else { rt_setjmp3(c); %s } }" % (nxt, SPILL, RELOAD, RELOAD)]
+                    impl = imp.lower()
+                    if impl.endswith("!interlockedincrement"):
+                        return ["{ uint32_t p_ = M32(esp); esp += 4; "
+                                "eax = __atomic_add_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }"]
+                    if impl.endswith("!interlockeddecrement"):
+                        return ["{ uint32_t p_ = M32(esp); esp += 4; "
+                                "eax = __atomic_sub_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }"]
+                    if impl.endswith("!interlockedexchange"):
+                        return ["{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
+                                "eax = __atomic_exchange_n((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }"]
+                    if impl.endswith("!interlockedexchangeadd"):
+                        return ["{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
+                                "eax = __atomic_fetch_add((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }"]
+                    if impl.endswith("!interlockedcompareexchange"):
+                        return ["{ uint32_t p_ = M32(esp), x_ = M32(esp + 4), exp_ = M32(esp + 8); esp += 12; "
+                                "__atomic_compare_exchange_n((uint32_t *)(mem_ + p_), &exp_, x_, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
+                                "eax = exp_; }"]
+                    if impl.endswith("!getcurrentthreadid"):
+                        return ["eax = M32(c->fs_base + 0x24u);"]
+                    if impl.endswith("!tlsgetvalue"):
+                        return ["{ uint32_t ti_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = 0; "
+                                "eax = ti_ < 64u ? M32(c->fs_base + 0xE10u + 4u * ti_) : "
+                                "(ti_ < 576u ? M32(c->fs_base + 0x1800u + 4u * (ti_ - 64u)) : 0u); }"]
             if direct:
                 return [self.call_direct(op.imm & 0xFFFFFFFF, nxt)]
             t = self.get(i, op, 4)
@@ -1197,6 +1259,11 @@ class Lifter:
             if op.type == x86.X86_OP_IMM:
                 return [self.goto(op.imm & 0xFFFFFFFF)]
             if i.address in jump_tables:
+                tgts = sorted({t for t in jump_tables[i.address] if t in self.block_starts})
+                if tgts:
+                    cases = " ".join("case 0x%Xu: goto L_%X;" % (t, t) for t in tgts)
+                    return ["{ uint32_t jt_ = %s; switch (jt_) { %s default: %s rt_call(c, jt_); return; } }" % (
+                        self.get(i, op, 4), cases, SPILL)]
                 return [self.indirect_jump(i, self.get(i, op, 4))]
             if op.type == x86.X86_OP_MEM and not op.mem.base and not op.mem.index and \
                     (op.mem.disp & 0xFFFFFFFF) in iat:

@@ -95,8 +95,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private static final int[] ANISO_V = {1, 2, 4, 8, 16};
     private static final String[] TEXQ = {"Baixa", "Média", "Alta"};
     private static final int[] TEXQ_V = {2, 1, 0};
-    private static final String[] SHADOW = {"Baixa", "Média", "Alta", "Ultra"};
-    private static final int[] SHADOW_V = {512, 1024, 2048, 4096};
+    private static final String[] SHADOW = {"Desligadas", "Baixa", "Média", "Alta", "Ultra"};
+    private static final int[] SHADOW_V = {0, 512, 1024, 2048, 4096};
     private static final String[] DECALS = {"Nenhum", "Baixo", "Médio", "Alto"};
     private static final int[] DECALS_V = {0, 100, 250, 1000};
     private static final String[] BLUR = {"Baixo", "Médio", "Alto"};
@@ -645,6 +645,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addSpinnerRow(displayPanel, "fps_limit", "Limite de FPS", FPS_LIMITS, 6);
         addSwitchRow(displayPanel, "vsync", "Sincronização vertical (VSync)", "Evita cortes na imagem", true);
         addSwitchRow(displayPanel, "fxaa", "FXAA", "Suavização leve pós-processada", false);
+        addSwitchRow(displayPanel, "perf_60fps", "Perfil 60 FPS Mobile (SD865)",
+                "Otimiza grama, árvores, reflexos d'água, partículas e cache de áudio para 60 FPS estáveis", true);
 
         LinearLayout driverPanel = makePanel(root, "Driver Vulkan (Adreno / Turnip)");
         driverGpuText = makeText("GPU: Driver do sistema (inicie o jogo uma vez para detectar)", 13, COL_TEXT, true);
@@ -750,7 +752,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addSpinnerRow(qualityPanel, "aa", "Antialiasing (MSAA)", AA, 0);
         addSpinnerRow(qualityPanel, "aniso", "Filtro anisotrópico", ANISO, 0);
         addSpinnerRow(qualityPanel, "texq", "Qualidade de texturas", TEXQ, 1);
-        addSpinnerRow(qualityPanel, "shadow", "Detalhe de sombras", SHADOW, 0);
+        addSpinnerRow(qualityPanel, "shadow", "Detalhe de sombras", SHADOW, 1);
         addSpinnerRow(qualityPanel, "decals", "Quantidade de decals", DECALS, 0);
         addSpinnerRow(qualityPanel, "blur", "Radial blur", BLUR, 0);
         addSpinnerRow(qualityPanel, "fade", "Distância de fade", FADE, 0);
@@ -877,7 +879,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     }
 
     private void applyPreset(int p) {
-        int[] tex = {1, 1, 2, 2}, shadow = {0, 1, 2, 3}, decals = {0, 1, 2, 3}, blur = {0, 1, 2, 2},
+        int[] tex = {1, 1, 2, 2}, shadow = {1, 2, 3, 4}, decals = {0, 1, 2, 3}, blur = {0, 1, 2, 2},
                 fade = {0, 1, 2, 3}, aa = {0, 0, 2, 3}, aniso = {0, 2, 3, 4};
         spinners.get("texq").setSelection(tex[p]);
         spinners.get("shadow").setSelection(shadow[p]);
@@ -887,6 +889,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         spinners.get("aa").setSelection(aa[p]);
         spinners.get("aniso").setSelection(aniso[p]);
         switches.get("fxaa").setChecked(false);
+        prefs.edit().putInt("appliedPreset", -1).apply();
     }
 
     // ---- Storage & Pickers ----
@@ -1812,13 +1815,44 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         }
     }
 
-    private static void seedSkyrimIniIfMissing(File game, File out) {
-        if (out.exists() || findCi(out.getParentFile(), "Skyrim.ini") != null) return;
-        File def = findCi(game, "Skyrim_default.ini");
-        if (def == null || !def.isFile()) return;
-        try (FileInputStream in = new FileInputStream(def); FileOutputStream os = new FileOutputStream(out)) {
-            byte[] buf = new byte[16384];
-            for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+    private void seedSkyrimIniIfMissing(File game, File out) {
+        File existing = out.exists() ? out : findCi(out.getParentFile(), "Skyrim.ini");
+        File target = existing != null ? existing : out;
+        if (!target.exists()) {
+            File def = findCi(game, "Skyrim_default.ini");
+            if (def != null && def.isFile()) {
+                try (FileInputStream in = new FileInputStream(def); FileOutputStream os = new FileOutputStream(target)) {
+                    byte[] buf = new byte[16384];
+                    for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        // Apply mobile 60 FPS Skyrim.ini optimizations non-destructively
+        try {
+            LinkedHashMap<String, LinkedHashMap<String, String>> ini = new LinkedHashMap<>();
+            readIni(target, ini);
+            boolean perf = chk("perf_60fps", true);
+            // Larger audio cache avoids constant xWMA re-streaming/decoding churn
+            put(ini, "Audio", "iAudioCacheSize", "8192");
+            put(ini, "Audio", "uMaxSizeForCachedSound", "1048576");
+            // Keep Havok step capped at 60 Hz (16.66 ms) for stable physics
+            put(ini, "HAVOK", "fMaxTime", "0.0166");
+            put(ini, "General", "bUseThreadedParticleSystem", "1");
+            put(ini, "General", "bUseThreadedMorpher", "1");
+            put(ini, "General", "bUseThreadedMeshes", "1");
+            put(ini, "General", "bUseThreadedTextures", "1");
+            put(ini, "General", "bUseThreadedLOD", "1");
+            if (perf) {
+                // Cut grass overdraw 3x-4x & disable CPU vertex-skinned trees in forests
+                put(ini, "Grass", "iMinGrassSize", "65");
+                put(ini, "Grass", "iMaxGrassTypesPerTexure", "4");
+                put(ini, "Display", "bRenderSkinnedTrees", "0");
+                put(ini, "Trees", "bRenderSkinnedTrees", "0");
+                put(ini, "Trees", "uiMaxSkinnedTreesToRender", "0");
+                put(ini, "Display", "fUpdateBudget", "0.0");
+            }
+            writeIni(target, ini);
         } catch (Exception ignored) {
         }
     }
@@ -1826,8 +1860,14 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private void writePrefs(File game, File out) throws Exception {
         LinkedHashMap<String, LinkedHashMap<String, String>> ini = new LinkedHashMap<>();
         readIni(out, ini);
-        File preset = findCi(game, PRESET_FILES[sel("preset")]);
-        if (preset != null) readIni(preset, ini);
+        int curPreset = sel("preset");
+        // Only merge preset template on first launch or when user explicitly changes Preset,
+        // so manual user tweaks in SkyrimPrefs.ini are preserved across launches.
+        if (!out.exists() || prefs.getInt("appliedPreset", -1) != curPreset) {
+            File preset = findCi(game, PRESET_FILES[curPreset]);
+            if (preset != null) readIni(preset, ini);
+            prefs.edit().putInt("appliedPreset", curPreset).apply();
+        }
         int[][] m = modes(sel("aspect"));
         int[] mode = m[Math.min(sel("res"), m.length - 1)];
         put(ini, "Display", "iSize W", Integer.toString(mode[0]));
@@ -1836,10 +1876,42 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         put(ini, "Display", "iMultiSample", Integer.toString(AA_V[sel("aa")]));
         put(ini, "Display", "iMaxAnisotropy", Integer.toString(ANISO_V[sel("aniso")]));
         put(ini, "Display", "iTexMipMapSkip", Integer.toString(TEXQ_V[sel("texq")]));
-        int sh = SHADOW_V[sel("shadow")];
-        put(ini, "Display", "iShadowMapResolution", Integer.toString(sh));
-        put(ini, "Display", "iShadowMapResolutionPrimary", Integer.toString(sh));
-        put(ini, "Display", "iShadowMapResolutionSecondary", Integer.toString(Math.max(512, sh / 2)));
+        int shIdx = Math.min(sel("shadow"), SHADOW_V.length - 1);
+        int sh = SHADOW_V[shIdx];
+        if (sh == 0) {
+            put(ini, "Display", "bDrawShadows", "0");
+            put(ini, "Display", "bDeferredShadows", "0");
+            put(ini, "Display", "bDrawLandShadows", "0");
+            put(ini, "Display", "bTreesReceiveShadows", "0");
+            put(ini, "Display", "bShadowsOnGrass", "0");
+            put(ini, "Display", "fShadowDistance", "0.0000");
+            put(ini, "Display", "fInteriorShadowDistance", "0.0000");
+            put(ini, "Display", "iShadowMapResolution", "256");
+            put(ini, "Display", "iShadowMapResolutionPrimary", "256");
+            put(ini, "Display", "iShadowMapResolutionSecondary", "256");
+        } else {
+            put(ini, "Display", "bDrawShadows", "1");
+            put(ini, "Display", "iShadowMapResolution", Integer.toString(sh));
+            put(ini, "Display", "iShadowMapResolutionPrimary", Integer.toString(sh));
+            put(ini, "Display", "iShadowMapResolutionSecondary", Integer.toString(Math.max(512, sh / 2)));
+            if (chk("perf_60fps", true)) {
+                put(ini, "Display", "bShadowsOnGrass", "0");
+                put(ini, "Display", "bTreesReceiveShadows", "0");
+                put(ini, "Display", "bDrawLandShadows", "0");
+                put(ini, "Display", "iBlurDeferredShadowMask", "0");
+                put(ini, "Display", "fShadowDistance", sh <= 512 ? "2000.0000" : "3000.0000");
+            }
+        }
+        if (chk("perf_60fps", true)) {
+            // Avoid extra full-scene water reflection passes & cap spell/fire particle overdraw
+            put(ini, "Water", "bReflectLODObjects", "0");
+            put(ini, "Water", "bReflectLODLand", "0");
+            put(ini, "Water", "bReflectLODTrees", "0");
+            put(ini, "Water", "bReflectSky", "1");
+            put(ini, "Water", "iWaterReflectWidth", "256");
+            put(ini, "Water", "iWaterReflectHeight", "256");
+            put(ini, "Particles", "iMaxDesired", "250");
+        }
         int dec = DECALS_V[sel("decals")];
         put(ini, "Decals", "bDecals", dec > 0 ? "1" : "0");
         put(ini, "Decals", "bSkinnedDecals", dec > 0 ? "1" : "0");
@@ -1857,6 +1929,10 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         put(ini, "MAIN", "bGamepadEnable", "1");
         put(ini, "Controls", "bGamePadRumble", chk("rumble", true) ? "1" : "0");
         put(ini, "Launcher", "bEnableFileSelection", "1");
+        writeIni(out, ini);
+    }
+
+    private static void writeIni(File out, LinkedHashMap<String, LinkedHashMap<String, String>> ini) throws Exception {
         try (Writer wr = new OutputStreamWriter(new FileOutputStream(out))) {
             for (Map.Entry<String, LinkedHashMap<String, String>> s : ini.entrySet()) {
                 wr.write("[" + s.getKey() + "]\r\n");

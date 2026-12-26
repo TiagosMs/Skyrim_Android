@@ -31,6 +31,7 @@ enum { FMT_PCM16, FMT_PCM8, FMT_F32, FMT_PCM24, FMT_PCM32, FMT_ADPCM, FMT_WMA1, 
 typedef struct {
     uint32_t flags, bytes, data, play_begin, play_len, loop_begin, loop_len, loop_count, ctx;
     int16_t *decoded;   /* ADPCM, decoded at submit */
+    float *decoded_f32; /* xWMA decoded directly as interleaved float32 PCM */
     uint32_t nframes;   /* frames in the whole buffer */
     uint32_t pos, end;  /* current frame, end of the play region */
     int loops_left;     /* 255 = forever */
@@ -48,9 +49,12 @@ struct Voice {
     uint8_t adpcm_coef[64];
     int ncoef;
 #ifdef HAVE_FFMPEG_WMA
+    pthread_mutex_t wma_lock;
     AVCodecContext *wma_ctx;
     AVFrame *wma_frame;
     AVPacket *wma_pkt;
+    uint8_t *wma_scratch;
+    size_t wma_scratch_cap;
 #endif
     float ratio, max_ratio;
     int running;
@@ -67,11 +71,13 @@ struct Voice {
     float matrix[MAX_SENDS][MAX_CH * MAX_CH];
     int matrix_set[MAX_SENDS];
     float *acc;         /* input accumulation for submix/master: in_ch * frames */
+    int acc_dirty;      /* non-zero when at least one voice routed audio into acc this pass */
 };
 
 static HComClass k_xa, k_src, k_sub, k_mst, k_fx;
 static pthread_mutex_t g_lock;
 static Voice *g_voices[MAX_VOICES];
+static int g_max_voice;
 static Voice *g_master;
 static uint32_t g_engine_cb[16];
 static int g_nengine_cb;
@@ -128,6 +134,7 @@ static void wma_close(Voice *v) {
     if (v->wma_pkt) { av_packet_free(&v->wma_pkt); v->wma_pkt = NULL; }
     if (v->wma_frame) { av_frame_free(&v->wma_frame); v->wma_frame = NULL; }
     if (v->wma_ctx) { avcodec_free_context(&v->wma_ctx); v->wma_ctx = NULL; }
+    if (v->wma_scratch) { free(v->wma_scratch); v->wma_scratch = NULL; v->wma_scratch_cap = 0; }
 }
 
 static int wma_open(Voice *v, uint32_t extra_addr, uint16_t extra_size) {
@@ -194,20 +201,39 @@ static int wma_open(Voice *v, uint32_t extra_addr, uint16_t extra_size) {
     return v->wma_frame && v->wma_pkt;
 }
 
+/* Decodes xWMA directly to interleaved float32 PCM outside global g_lock
+ * (guarded only by per-voice wma_lock) using a reusable padded packet buffer. */
 static void wma_decode_buffer(Voice *v, XBuf *x) {
-    if (!v->wma_ctx || !v->wma_frame || !v->wma_pkt || !x->bytes) { x->nframes = 0; return; }
+    pthread_mutex_lock(&v->wma_lock);
+    if (!v->wma_ctx || !v->wma_frame || !v->wma_pkt || !x->bytes) {
+        pthread_mutex_unlock(&v->wma_lock);
+        x->nframes = 0;
+        return;
+    }
     uint32_t step = v->block_align ? (uint32_t)v->block_align : x->bytes;
     int ch = v->in_ch;
-    uint32_t cap = 4096, total = 0;
-    int16_t *pcm = malloc(sizeof(int16_t) * (size_t)cap * (size_t)ch + 2);
-    if (!pcm) { x->nframes = 0; return; }
+    uint32_t nblk = (x->bytes + step - 1) / step;
+    uint32_t cap = nblk * 2048u;
+    if (cap < 4096u) cap = 4096u;
+    uint32_t total = 0;
+    float *pcm = malloc(sizeof(float) * (size_t)cap * (size_t)ch + 16);
+    if (!pcm) { pthread_mutex_unlock(&v->wma_lock); x->nframes = 0; return; }
+
+    size_t need_scratch = (size_t)step + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (v->wma_scratch_cap < need_scratch) {
+        uint8_t *ns = realloc(v->wma_scratch, need_scratch);
+        if (!ns) { free(pcm); pthread_mutex_unlock(&v->wma_lock); x->nframes = 0; return; }
+        v->wma_scratch = ns;
+        v->wma_scratch_cap = need_scratch;
+    }
 
     for (uint32_t off = 0; off < x->bytes; off += step) {
         uint32_t sz = x->bytes - off;
         if (sz > step) sz = step;
-        av_packet_unref(v->wma_pkt);
-        if (av_new_packet(v->wma_pkt, (int)sz) < 0) break;
-        memcpy(v->wma_pkt->data, MEM + x->data + off, sz);
+        memcpy(v->wma_scratch, MEM + x->data + off, sz);
+        memset(v->wma_scratch + sz, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        v->wma_pkt->data = v->wma_scratch;
+        v->wma_pkt->size = (int)sz;
         if (avcodec_send_packet(v->wma_ctx, v->wma_pkt) < 0) continue;
         while (avcodec_receive_frame(v->wma_ctx, v->wma_frame) == 0) {
             int nf = v->wma_frame->nb_samples;
@@ -215,46 +241,55 @@ static void wma_decode_buffer(Voice *v, XBuf *x) {
             if (nf <= 0 || fch <= 0) continue;
             if (total + (uint32_t)nf > cap) {
                 while (total + (uint32_t)nf > cap) cap *= 2;
-                int16_t *np = realloc(pcm, sizeof(int16_t) * (size_t)cap * (size_t)ch + 2);
-                if (!np) { free(pcm); x->nframes = 0; return; }
+                float *np = realloc(pcm, sizeof(float) * (size_t)cap * (size_t)ch + 16);
+                if (!np) { free(pcm); pthread_mutex_unlock(&v->wma_lock); x->nframes = 0; return; }
                 pcm = np;
             }
-            int16_t *dst = pcm + (size_t)total * (size_t)ch;
+            float *dst = pcm + (size_t)total * (size_t)ch;
             int fmt = v->wma_frame->format;
             if (fmt == AV_SAMPLE_FMT_FLTP) {
-                for (int i = 0; i < nf; i++)
-                    for (int c = 0; c < ch; c++) {
-                        int sc = c < fch ? c : fch - 1;
-                        dst[i * ch + c] = f32_to_s16(((const float *)v->wma_frame->extended_data[sc])[i]);
-                    }
+                if (ch == 1) {
+                    memcpy(dst, v->wma_frame->extended_data[0], sizeof(float) * (size_t)nf);
+                } else if (ch == 2 && fch >= 2) {
+                    const float *s0 = (const float *)v->wma_frame->extended_data[0];
+                    const float *s1 = (const float *)v->wma_frame->extended_data[1];
+                    for (int i = 0; i < nf; i++) { dst[2 * i] = s0[i]; dst[2 * i + 1] = s1[i]; }
+                } else {
+                    for (int i = 0; i < nf; i++)
+                        for (int c = 0; c < ch; c++) {
+                            int sc = c < fch ? c : fch - 1;
+                            dst[i * ch + c] = ((const float *)v->wma_frame->extended_data[sc])[i];
+                        }
+                }
             } else if (fmt == AV_SAMPLE_FMT_FLT) {
                 const float *src = (const float *)v->wma_frame->data[0];
-                for (int i = 0; i < nf; i++)
-                    for (int c = 0; c < ch; c++) {
-                        int sc = c < fch ? c : fch - 1;
-                        dst[i * ch + c] = f32_to_s16(src[i * fch + sc]);
-                    }
+                if (ch == fch) memcpy(dst, src, sizeof(float) * (size_t)nf * (size_t)ch);
+                else for (int i = 0; i < nf; i++)
+                    for (int c = 0; c < ch; c++) dst[i * ch + c] = src[i * fch + (c < fch ? c : fch - 1)];
             } else if (fmt == AV_SAMPLE_FMT_S16P) {
                 for (int i = 0; i < nf; i++)
                     for (int c = 0; c < ch; c++) {
                         int sc = c < fch ? c : fch - 1;
-                        dst[i * ch + c] = ((const int16_t *)v->wma_frame->extended_data[sc])[i];
+                        dst[i * ch + c] = ((const int16_t *)v->wma_frame->extended_data[sc])[i] * (1.0f / 32768.0f);
                     }
             } else if (fmt == AV_SAMPLE_FMT_S16) {
                 const int16_t *src = (const int16_t *)v->wma_frame->data[0];
                 for (int i = 0; i < nf; i++)
                     for (int c = 0; c < ch; c++) {
                         int sc = c < fch ? c : fch - 1;
-                        dst[i * ch + c] = src[i * fch + sc];
+                        dst[i * ch + c] = src[i * fch + sc] * (1.0f / 32768.0f);
                     }
             } else {
-                memset(dst, 0, sizeof(int16_t) * (size_t)nf * (size_t)ch);
+                memset(dst, 0, sizeof(float) * (size_t)nf * (size_t)ch);
             }
             total += (uint32_t)nf;
         }
     }
+    v->wma_pkt->data = NULL;
+    v->wma_pkt->size = 0;
     if (x->flags & 0x40) avcodec_flush_buffers(v->wma_ctx);  /* XAUDIO2_END_OF_STREAM */
-    x->decoded = pcm;
+    pthread_mutex_unlock(&v->wma_lock);
+    x->decoded_f32 = pcm;
     x->nframes = total;
 }
 #endif
@@ -309,23 +344,41 @@ static void set_format(Voice *v, uint32_t wf) {
     v->bpf = is_decoded_s16 ? 2 * v->in_ch : v->block_align ? v->block_align : v->in_ch * bits / 8;
 }
 
-static void read_frame(Voice *v, XBuf *b, uint32_t f, float *out) {
+static inline void read_frame(Voice *v, XBuf *b, uint32_t f, float *out) {
     int ch = v->in_ch;
-    if (b->decoded) { for (int c = 0; c < ch; c++) out[c] = b->decoded[f * ch + c] / 32768.0f; return; }
+    if (b->decoded_f32) {
+        const float *s = b->decoded_f32 + (size_t)f * (size_t)ch;
+        for (int c = 0; c < ch; c++) out[c] = s[c];
+        return;
+    }
+    if (b->decoded) {
+        const int16_t *s = b->decoded + (size_t)f * (size_t)ch;
+        for (int c = 0; c < ch; c++) out[c] = s[c] * (1.0f / 32768.0f);
+        return;
+    }
     uint32_t a = b->data + f * (uint32_t)v->bpf;
     switch (v->fmt) {
-    case FMT_PCM16: for (int c = 0; c < ch; c++) out[c] = (int16_t)M16(a + 2 * c) / 32768.0f; break;
-    case FMT_PCM8: for (int c = 0; c < ch; c++) out[c] = ((float)M8(a + c) - 128.0f) / 128.0f; break;
+    case FMT_PCM16: for (int c = 0; c < ch; c++) out[c] = (int16_t)M16(a + 2 * c) * (1.0f / 32768.0f); break;
+    case FMT_PCM8: for (int c = 0; c < ch; c++) out[c] = ((float)M8(a + c) - 128.0f) * (1.0f / 128.0f); break;
     case FMT_F32: for (int c = 0; c < ch; c++) out[c] = MF32(a + 4 * c); break;
     case FMT_PCM24:
         for (int c = 0; c < ch; c++) {
             int32_t s = (int32_t)(M8(a + 3 * c) | M8(a + 3 * c + 1) << 8 | M8(a + 3 * c + 2) << 16) << 8;
-            out[c] = s / 2147483648.0f;
+            out[c] = s * (1.0f / 2147483648.0f);
         }
         break;
-    case FMT_PCM32: for (int c = 0; c < ch; c++) out[c] = (int32_t)M32(a + 4 * c) / 2147483648.0f; break;
+    case FMT_PCM32: for (int c = 0; c < ch; c++) out[c] = (int32_t)M32(a + 4 * c) * (1.0f / 2147483648.0f); break;
     default: for (int c = 0; c < ch; c++) out[c] = 0; break;
     }
+}
+
+/* Deferred free list so buffer frees never run while holding g_lock. */
+static void *g_free_ptrs[512];
+static int g_nfree_ptrs;
+static void defer_free(void *p) {
+    if (!p) return;
+    if (g_nfree_ptrs < 512) g_free_ptrs[g_nfree_ptrs++] = p;
+    else free(p);
 }
 
 /* ---------------------------------------------------------------- events */
@@ -362,7 +415,8 @@ static int next_frame(Voice *v, float *out) {
         /* buffer finished */
         push_event(v, 4, b->ctx);  /* OnBufferEnd */
         if (b->flags & 0x40) push_event(v, 2, 0);  /* XAUDIO2_END_OF_STREAM -> OnStreamEnd */
-        free(b->decoded);
+        defer_free(b->decoded); b->decoded = NULL;
+        defer_free(b->decoded_f32); b->decoded_f32 = NULL;
         v->qhead = (v->qhead + 1) % MAX_QUEUE;
         v->qn--;
     }
@@ -386,43 +440,119 @@ static void default_matrix(int sc, int dc, float *m) {
 }
 
 static void route(Voice *v, const float *in, int frames) {
+    if (v->volume == 0.0f) return;
     Voice *dests[MAX_SENDS];
     int n = v->nsends;
     for (int i = 0; i < n; i++) dests[i] = v->send[i];
     if (!n && g_master && v != g_master) { dests[0] = g_master; n = 1; }
+    int sc = v->in_ch;
     for (int i = 0; i < n; i++) {
         Voice *d = dests[i];
         if (!d || d->dead || !d->acc) continue;
+        int dc_n = d->in_ch;
         float m[MAX_CH * MAX_CH];
-        if (i < v->nsends && v->matrix_set[i]) memcpy(m, v->matrix[i], sizeof m);
-        else default_matrix(v->in_ch, d->in_ch, m);
-        for (int s = 0; s < v->in_ch; s++) {
+        if (i < v->nsends && v->matrix_set[i]) memcpy(m, v->matrix[i], sizeof(float) * (size_t)(sc * dc_n));
+        else default_matrix(sc, dc_n, m);
+        int any_gain = 0;
+        for (int s = 0; s < sc; s++) {
             float g = v->volume * v->chvol[s];
-            for (int dc = 0; dc < d->in_ch; dc++) m[dc * v->in_ch + s] *= g;
-        }
-        for (int f = 0; f < frames; f++)
-            for (int dc = 0; dc < d->in_ch; dc++) {
-                float sum = 0;
-                for (int s = 0; s < v->in_ch; s++) sum += m[dc * v->in_ch + s] * in[f * v->in_ch + s];
-                d->acc[f * d->in_ch + dc] += sum;
+            for (int dc = 0; dc < dc_n; dc++) {
+                float mv = m[dc * sc + s] * g;
+                m[dc * sc + s] = mv;
+                if (mv != 0.0f) any_gain = 1;
             }
+        }
+        if (!any_gain) continue;
+        d->acc_dirty = 1;
+        float *acc = d->acc;
+        if (sc == 1 && dc_n == 2) {
+            float g0 = m[0], g1 = m[1];
+            for (int f = 0; f < frames; f++) {
+                float x = in[f];
+                acc[2 * f] += g0 * x;
+                acc[2 * f + 1] += g1 * x;
+            }
+        } else if (sc == 2 && dc_n == 2) {
+            float m00 = m[0], m01 = m[1], m10 = m[2], m11 = m[3];
+            for (int f = 0; f < frames; f++) {
+                float x0 = in[2 * f], x1 = in[2 * f + 1];
+                acc[2 * f] += m00 * x0 + m01 * x1;
+                acc[2 * f + 1] += m10 * x0 + m11 * x1;
+            }
+        } else {
+            for (int f = 0; f < frames; f++)
+                for (int dc = 0; dc < dc_n; dc++) {
+                    float sum = 0;
+                    for (int s = 0; s < sc; s++) sum += m[dc * sc + s] * in[f * sc + s];
+                    acc[f * dc_n + dc] += sum;
+                }
+        }
     }
 }
 
 static void mix_source(Voice *v, int frames, float *tmp) {
+    /* Fast skip for starved/pooled voices with no queued buffers */
+    if (!v->qn) return;
     float step = v->ratio * (float)v->rate / (float)g_rate;
     int ch = v->in_ch;
+    /* Unity-rate fast path: avoids per-sample linear interpolation & memcpy */
+    if (fabsf(step - 1.0f) < 1e-4f && v->frac < 1e-4) {
+        int out_f = 0;
+        while (out_f < frames && v->qn) {
+            XBuf *b = &v->q[v->qhead];
+            if (!b->started) {
+                b->started = 1;
+                push_event(v, 3, b->ctx);
+            }
+            if (b->pos < b->end) {
+                uint32_t avail = b->end - b->pos;
+                uint32_t take = (uint32_t)(frames - out_f);
+                if (take > avail) take = avail;
+                if (b->decoded_f32) {
+                    memcpy(tmp + (size_t)out_f * (size_t)ch,
+                           b->decoded_f32 + (size_t)b->pos * (size_t)ch,
+                           sizeof(float) * (size_t)take * (size_t)ch);
+                } else {
+                    for (uint32_t k = 0; k < take; k++)
+                        read_frame(v, b, b->pos + k, tmp + (size_t)(out_f + (int)k) * (size_t)ch);
+                }
+                b->pos += take;
+                v->played += take;
+                out_f += (int)take;
+                if (b->pos >= b->end && b->loops_left && b->loop_len) {
+                    if (b->loops_left != 255) b->loops_left--;
+                    b->pos = b->loop_begin;
+                    b->end = b->loop_begin + b->loop_len;
+                    if (b->end > b->nframes) b->end = b->nframes;
+                    push_event(v, 5, b->ctx);
+                }
+                continue;
+            }
+            push_event(v, 4, b->ctx);
+            if (b->flags & 0x40) push_event(v, 2, 0);
+            defer_free(b->decoded); b->decoded = NULL;
+            defer_free(b->decoded_f32); b->decoded_f32 = NULL;
+            v->qhead = (v->qhead + 1) % MAX_QUEUE;
+            v->qn--;
+        }
+        if (out_f == 0) return;
+        if (out_f < frames) memset(tmp + (size_t)out_f * (size_t)ch, 0, sizeof(float) * (size_t)(frames - out_f) * (size_t)ch);
+        v->primed = 0;
+        route(v, tmp, frames);
+        return;
+    }
     if (!v->primed) {
         next_frame(v, v->cur);
-        memcpy(v->prev, v->cur, sizeof v->prev);
+        for (int c = 0; c < ch; c++) v->prev[c] = v->cur[c];
         v->primed = 1;
         v->frac = 0;
     }
     for (int f = 0; f < frames; f++) {
-        for (int c = 0; c < ch; c++) tmp[f * ch + c] = v->prev[c] + (v->cur[c] - v->prev[c]) * (float)v->frac;
+        float fr = (float)v->frac;
+        for (int c = 0; c < ch; c++) tmp[f * ch + c] = v->prev[c] + (v->cur[c] - v->prev[c]) * fr;
         v->frac += step;
         while (v->frac >= 1.0) {
-            memcpy(v->prev, v->cur, sizeof v->prev);
+            for (int c = 0; c < ch; c++) v->prev[c] = v->cur[c];
             next_frame(v, v->cur);
             v->frac -= 1.0;
         }
@@ -441,7 +571,8 @@ static void engine_pass(CPU *c, int frames, float *out) {
     uint32_t cbs[MAX_VOICES], req[MAX_VOICES];
     int ncb = 0;
     pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < MAX_VOICES; i++) {
+    int vmax = g_max_voice;
+    for (int i = 0; i < vmax; i++) {
         Voice *v = g_voices[i];
         if (!v || v->dead || v->kind != V_SOURCE || !v->callback || !v->running) continue;
         /* bytes the voice needs beyond what is queued for this pass */
@@ -461,24 +592,37 @@ static void engine_pass(CPU *c, int frames, float *out) {
         rt_invoke(c, M32(M32(cbs[i])), 2, args);  /* OnVoiceProcessingPassStart */
     }
 
+    Voice *submixes[MAX_VOICES];
+    int nsub = 0;
     pthread_mutex_lock(&g_lock);
     g_nev = 0;
-    for (int i = 0; i < MAX_VOICES; i++) {
+    g_nfree_ptrs = 0;
+    vmax = g_max_voice;
+    for (int i = 0; i < vmax; i++) {
         Voice *v = g_voices[i];
-        if (v && !v->dead && v->acc) memset(v->acc, 0, sizeof(float) * (size_t)(v->in_ch * frames));
+        if (!v || v->dead) continue;
+        if (v->acc) {
+            memset(v->acc, 0, sizeof(float) * (size_t)(v->in_ch * frames));
+            v->acc_dirty = 0;
+        }
+        if (v->kind == V_SUBMIX) submixes[nsub++] = v;
     }
-    for (int i = 0; i < MAX_VOICES; i++) {
+    for (int i = 0; i < vmax; i++) {
         Voice *v = g_voices[i];
         if (v && !v->dead && v->kind == V_SOURCE && v->running) mix_source(v, frames, tmp);
     }
-    /* submixes in processing-stage order, then the master */
-    for (int stage = 0; stage < 64; stage++)
-        for (int i = 0; i < MAX_VOICES; i++) {
-            Voice *v = g_voices[i];
-            if (!v || v->dead || v->kind != V_SUBMIX || v->stage != stage) continue;
-            route(v, v->acc, frames);
-        }
-    if (g_master && g_master->acc) {
+    /* Submixes in stage order: sort tiny active list instead of 64x1024 scan */
+    for (int i = 1; i < nsub; i++) {
+        Voice *key = submixes[i];
+        int j = i - 1;
+        while (j >= 0 && submixes[j]->stage > key->stage) { submixes[j + 1] = submixes[j]; j--; }
+        submixes[j + 1] = key;
+    }
+    for (int i = 0; i < nsub; i++) {
+        Voice *v = submixes[i];
+        if (v->acc_dirty) route(v, v->acc, frames);
+    }
+    if (g_master && g_master->acc && g_master->acc_dirty) {
         Voice *m = g_master;
         for (int f = 0; f < frames; f++) {
             float l = 0, r = 0;
@@ -497,7 +641,12 @@ static void engine_pass(CPU *c, int frames, float *out) {
     int nev = g_nev;
     static Event ev[MAX_EVENTS];
     memcpy(ev, g_ev, sizeof(Event) * (size_t)nev);
+    int nfp = g_nfree_ptrs;
+    void *local_free[512];
+    if (nfp) memcpy(local_free, g_free_ptrs, sizeof(void *) * (size_t)nfp);
     pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < nfp; i++) free(local_free[i]);
 
     for (int i = 0; i < nev; i++) {
         if (ev[i].v->dead) continue;
@@ -510,20 +659,33 @@ static void engine_pass(CPU *c, int frames, float *out) {
         args[0] = g_engine_cb[i];
         rt_invoke(c, M32(M32(g_engine_cb[i]) + 4), 1, args);  /* OnProcessingPassEnd */
     }
-    /* free voices destroyed during the pass */
+    /* Detach dead voices under lock, then close/free FFmpeg contexts unlocked */
+    Voice *dead_list[128];
+    int ndead = 0;
     pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < MAX_VOICES; i++) {
+    for (int i = 0; i < g_max_voice && ndead < 128; i++) {
         Voice *v = g_voices[i];
         if (!v || !v->dead) continue;
-        for (int k = 0; k < v->qn; k++) free(v->q[(v->qhead + k) % MAX_QUEUE].decoded);
+        dead_list[ndead++] = v;
+        g_voices[i] = NULL;
+    }
+    while (g_max_voice > 0 && !g_voices[g_max_voice - 1]) g_max_voice--;
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < ndead; i++) {
+        Voice *v = dead_list[i];
+        for (int k = 0; k < v->qn; k++) {
+            XBuf *b = &v->q[(v->qhead + k) % MAX_QUEUE];
+            free(b->decoded);
+            free(b->decoded_f32);
+        }
 #ifdef HAVE_FFMPEG_WMA
         wma_close(v);
+        pthread_mutex_destroy(&v->wma_lock);
 #endif
         free(v->acc);
         free(v);
-        g_voices[i] = NULL;
     }
-    pthread_mutex_unlock(&g_lock);
 }
 
 static uint64_t now_us(void) {
@@ -536,28 +698,18 @@ static void *engine_main(void *arg) {
     (void)arg;
     CPU *c = rt_new_cpu();
     rt_thread_init(c);
+    { extern void rt_pin_background_thread(void); rt_pin_background_thread(); }
     int frames = g_rate * PASS_FRAMES_MS / 1000;
     float *out = malloc(sizeof(float) * 2 * (size_t)frames);
     uint64_t next = now_us();
+    const Uint32 hi_water = (Uint32)(4 * frames * 2 * sizeof(float));
     for (;;) {
         if (g_dev) {
-            /* keep about 40 ms queued; a device that stops draining for 200 ms
-             * is dropped and mixing continues on the timer */
-            Uint32 q0 = SDL_GetQueuedAudioSize(g_dev), q;
-            uint64_t t0 = now_us();
-            while ((q = SDL_GetQueuedAudioSize(g_dev)) > (Uint32)(4 * frames * 2 * sizeof(float))) {
-                if (q < q0) { q0 = q; t0 = now_us(); }
-                else if (now_us() - t0 > 200000) {
-                    LOG("xaudio2: audio device stalled, mixing silently");
-                    SDL_CloseAudioDevice(g_dev);
-                    g_dev = 0;
-                    next = now_us();
-                    break;
-                }
-                usleep(1000);
+            /* Keep ~40 ms queued; sleep cleanly without 1 kHz polling or permanent close on pause. */
+            while (SDL_GetQueuedAudioSize(g_dev) > hi_water) {
+                usleep(4000);
             }
-        }
-        if (!g_dev) {
+        } else {
             uint64_t t = now_us();
             if (t < next) usleep((useconds_t)(next - t));
             next += PASS_FRAMES_MS * 1000;
@@ -578,9 +730,10 @@ static void engine_start_thread(void) {
     want.format = AUDIO_F32SYS;
     want.channels = 2;
     want.samples = 1024;
-    rt_host_affinity_begin();  /* SDL's audio thread runs no guest code */
-    g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    { extern void rt_pin_background_thread(void); rt_pin_background_thread(); }  /* SDL's audio thread runs on little cores */
+    g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     rt_host_affinity_end();
+    if (g_dev && have.freq > 0) g_rate = have.freq;
     if (!g_dev) LOG("xaudio2: SDL_OpenAudioDevice failed: %s (mixing silently)", SDL_GetError());
     else SDL_PauseAudioDevice(g_dev, 0);
     pthread_t t;
@@ -589,7 +742,7 @@ static void engine_start_thread(void) {
 }
 
 /* ---------------------------------------------------------------- voices */
-static Voice *voice_new(int kind, int ch, int rate, uint32_t flags) {
+static Voice *voice_alloc(int kind, int ch, int rate, uint32_t flags) {
     Voice *v = calloc(1, sizeof *v);
     v->kind = kind;
     v->in_ch = ch < 1 ? 2 : ch > MAX_CH ? MAX_CH : ch;
@@ -598,11 +751,27 @@ static Voice *voice_new(int kind, int ch, int rate, uint32_t flags) {
     v->volume = 1.0f;
     v->ratio = 1.0f;
     for (int i = 0; i < MAX_CH; i++) v->chvol[i] = 1.0f;
+#ifdef HAVE_FFMPEG_WMA
+    pthread_mutex_init(&v->wma_lock, NULL);
+#endif
     if (kind != V_SOURCE) v->acc = calloc((size_t)(v->in_ch * 48000 / 10 * 2), sizeof(float));
+    return v;
+}
+
+static void voice_register(Voice *v) {
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < MAX_VOICES; i++)
-        if (!g_voices[i]) { g_voices[i] = v; break; }
+        if (!g_voices[i]) {
+            g_voices[i] = v;
+            if (i + 1 > g_max_voice) g_max_voice = i + 1;
+            break;
+        }
     pthread_mutex_unlock(&g_lock);
+}
+
+static Voice *voice_new(int kind, int ch, int rate, uint32_t flags) {
+    Voice *v = voice_alloc(kind, ch, rate, flags);
+    voice_register(v);
     return v;
 }
 
@@ -701,24 +870,32 @@ SHIM(xv_DestroyVoice) {
     pthread_mutex_lock(&g_lock);
     v->dead = 1;
     if (v == g_master) g_master = NULL;
-    for (int i = 0; i < MAX_VOICES; i++) {
+    for (int i = 0; i < g_max_voice; i++) {
         Voice *o = g_voices[i];
         if (o) for (int k = 0; k < o->nsends; k++) if (o->send[k] == v) o->send[k] = NULL;
+    }
+    int free_now = !g_running;
+    if (free_now) {
+        for (int i = 0; i < g_max_voice; i++)
+            if (g_voices[i] == v) { g_voices[i] = NULL; break; }
+        while (g_max_voice > 0 && !g_voices[g_max_voice - 1]) g_max_voice--;
     }
     pthread_mutex_unlock(&g_lock);
     g_hcom_slots[M32(g + 8)] = NULL;
     M32(g) = 0xDEAD0002u;
     gfree(g);
-    if (!g_running) {  /* no engine pass will free it */
-        pthread_mutex_lock(&g_lock);
-        for (int i = 0; i < MAX_VOICES; i++)
-            if (g_voices[i] == v) {
+    if (free_now) {
+        for (int k = 0; k < v->qn; k++) {
+            XBuf *b = &v->q[(v->qhead + k) % MAX_QUEUE];
+            free(b->decoded);
+            free(b->decoded_f32);
+        }
 #ifdef HAVE_FFMPEG_WMA
-                wma_close(v);
+        wma_close(v);
+        pthread_mutex_destroy(&v->wma_lock);
 #endif
-                free(v->acc); free(v); g_voices[i] = NULL;
-            }
-        pthread_mutex_unlock(&g_lock);
+        free(v->acc);
+        free(v);
     }
     RET(0, 1);
 }
@@ -727,70 +904,89 @@ SHIM(xs_Stop) { V->running = 0; RET(0, 3); }
 SHIM(xs_SubmitSourceBuffer) {
     Voice *v = V;
     uint32_t b = ARG(1);
-    pthread_mutex_lock(&g_lock);
-    if (v->qn >= MAX_QUEUE) { pthread_mutex_unlock(&g_lock); RET(0x88960001u, 3); } /* XAUDIO2_E_INVALID_CALL */
-    XBuf *x = &v->q[(v->qhead + v->qn) % MAX_QUEUE];
-    memset(x, 0, sizeof *x);
-    x->flags = M32(b);
-    x->bytes = M32(b + 4);
-    x->data = M32(b + 8);
-    x->play_begin = M32(b + 12);
-    x->play_len = M32(b + 16);
-    x->loop_begin = M32(b + 20);
-    x->loop_len = M32(b + 24);
-    x->loop_count = M32(b + 28);
-    x->ctx = M32(b + 32);
+    XBuf tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.flags = M32(b);
+    tmp.bytes = M32(b + 4);
+    tmp.data = M32(b + 8);
+    tmp.play_begin = M32(b + 12);
+    tmp.play_len = M32(b + 16);
+    tmp.loop_begin = M32(b + 20);
+    tmp.loop_len = M32(b + 24);
+    tmp.loop_count = M32(b + 28);
+    tmp.ctx = M32(b + 32);
+
+    /* Decode ADPCM/xWMA completely OUTSIDE global g_lock so mixer & main thread never stall. */
     if (v->fmt == FMT_ADPCM && v->block_align && v->spb) {
-        uint32_t nb = x->bytes / (uint32_t)v->block_align;
-        x->nframes = nb * (uint32_t)v->spb;
-        x->decoded = malloc(sizeof(int16_t) * (size_t)x->nframes * (size_t)v->in_ch + 2);
-        for (uint32_t i = 0; i < nb; i++)
-            adpcm_block(v, MEM + x->data + i * (uint32_t)v->block_align, x->decoded + (size_t)i * (size_t)v->spb * (size_t)v->in_ch);
+        uint32_t nb = tmp.bytes / (uint32_t)v->block_align;
+        tmp.nframes = nb * (uint32_t)v->spb;
+        tmp.decoded = malloc(sizeof(int16_t) * (size_t)tmp.nframes * (size_t)v->in_ch + 2);
+        if (tmp.decoded) {
+            for (uint32_t i = 0; i < nb; i++)
+                adpcm_block(v, MEM + tmp.data + i * (uint32_t)v->block_align,
+                            tmp.decoded + (size_t)i * (size_t)v->spb * (size_t)v->in_ch);
+        } else tmp.nframes = 0;
 #ifdef HAVE_FFMPEG_WMA
     } else if (v->fmt == FMT_WMA1 || v->fmt == FMT_WMA2 || v->fmt == FMT_WMAPRO) {
-        wma_decode_buffer(v, x);
+        wma_decode_buffer(v, &tmp);
 #endif
     } else if (v->fmt == FMT_NONE) {
-        x->nframes = 0;
+        tmp.nframes = 0;
     } else {
-        x->nframes = v->bpf ? x->bytes / (uint32_t)v->bpf : 0;
+        tmp.nframes = v->bpf ? tmp.bytes / (uint32_t)v->bpf : 0;
     }
-    x->pos = x->play_begin < x->nframes ? x->play_begin : x->nframes;
-    x->end = x->play_len ? x->play_begin + x->play_len : x->nframes;
-    if (x->end > x->nframes) x->end = x->nframes;
-    if (!x->loop_len && x->loop_count) x->loop_len = x->end - x->loop_begin;
-    x->loops_left = x->loop_count == 255 ? 255 : (int)x->loop_count;
+    tmp.pos = tmp.play_begin < tmp.nframes ? tmp.play_begin : tmp.nframes;
+    tmp.end = tmp.play_len ? tmp.play_begin + tmp.play_len : tmp.nframes;
+    if (tmp.end > tmp.nframes) tmp.end = tmp.nframes;
+    if (!tmp.loop_len && tmp.loop_count) tmp.loop_len = tmp.end - tmp.loop_begin;
+    tmp.loops_left = tmp.loop_count == 255 ? 255 : (int)tmp.loop_count;
+
+    pthread_mutex_lock(&g_lock);
+    if (v->qn >= MAX_QUEUE || v->dead) {
+        pthread_mutex_unlock(&g_lock);
+        free(tmp.decoded);
+        free(tmp.decoded_f32);
+        RET(0x88960001u, 3);
+    }
+    v->q[(v->qhead + v->qn) % MAX_QUEUE] = tmp;
     v->qn++;
     pthread_mutex_unlock(&g_lock);
     RET(0, 3);
 }
 SHIM(xs_FlushSourceBuffers) {
     Voice *v = V;
+    void *to_free[MAX_QUEUE * 2];
+    int nf = 0;
     pthread_mutex_lock(&g_lock);
-    /* every queued buffer but the playing one ends, reporting OnBufferEnd on
-     * the next pass: keep the current one, mark the rest finished */
     for (int k = v->running ? 1 : 0; k < v->qn; k++) {
         XBuf *b = &v->q[(v->qhead + k) % MAX_QUEUE];
         b->pos = b->end;
         b->loops_left = 0;
         b->flags &= ~0x40u;
     }
-    if (!v->running && v->qn && !g_running) {  /* stopped engine: drop at once */
-        for (int k = 0; k < v->qn; k++) free(v->q[(v->qhead + k) % MAX_QUEUE].decoded);
+    if (!v->running && v->qn && !g_running) {
+        for (int k = 0; k < v->qn; k++) {
+            XBuf *b = &v->q[(v->qhead + k) % MAX_QUEUE];
+            if (b->decoded) { to_free[nf++] = b->decoded; b->decoded = NULL; }
+            if (b->decoded_f32) { to_free[nf++] = b->decoded_f32; b->decoded_f32 = NULL; }
+        }
         v->qn = 0;
     }
-#ifdef HAVE_FFMPEG_WMA
-    if (v->wma_ctx) avcodec_flush_buffers(v->wma_ctx);
-#endif
     pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < nf; i++) free(to_free[i]);
+#ifdef HAVE_FFMPEG_WMA
+    pthread_mutex_lock(&v->wma_lock);
+    if (v->wma_ctx) avcodec_flush_buffers(v->wma_ctx);
+    pthread_mutex_unlock(&v->wma_lock);
+#endif
     RET(0, 1);
 }
 SHIM(xs_Discontinuity) {
 #ifdef HAVE_FFMPEG_WMA
     Voice *v = V;
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&v->wma_lock);
     if (v->wma_ctx) avcodec_flush_buffers(v->wma_ctx);
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&v->wma_lock);
 #endif
     RET(0, 1);
 }
@@ -885,13 +1081,15 @@ SHIM(xa_UnregisterForCallbacks) {
 /* CreateSourceVoice(this, ppVoice, pFormat, Flags, MaxFrequencyRatio, pCallback, pSendList, pEffectChain) */
 SHIM(xa_CreateSourceVoice) {
     uint32_t wf = ARG(2);
-    Voice *v = voice_new(V_SOURCE, M16(wf + 2), (int)M32(wf + 4), ARG(3));
-    pthread_mutex_lock(&g_lock);
+    /* Initialize FFmpeg decoder BEFORE registering voice / locking g_lock */
+    Voice *v = voice_alloc(V_SOURCE, M16(wf + 2), (int)M32(wf + 4), ARG(3));
     set_format(v, wf);
     v->max_ratio = ARGF(4);
     v->callback = ARG(5);
+    pthread_mutex_lock(&g_lock);
     set_sends(v, ARG(6));
     pthread_mutex_unlock(&g_lock);
+    voice_register(v);
     v->guest = hcom_new(&k_src, v);
     M32(ARG(1)) = v->guest;
     TRACE("xaudio2: source voice %d ch %d Hz fmt %d cb %08x", v->in_ch, v->rate, v->fmt, v->callback);

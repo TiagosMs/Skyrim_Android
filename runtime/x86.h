@@ -24,27 +24,31 @@ typedef union {
     int32_t i[4];
     uint64_t q[2];
 } Xmm;
+typedef Xmm __attribute__((aligned(1), may_alias)) XmmU;
 
+/* Layout places xmm[8] at exact offset 128 (0x80, 16-byte aligned, two exact
+ * 64-byte L1D cache lines) so zero XMM registers straddle cache lines on Cortex-A77. */
 typedef struct CPU {
-    uint32_t r[8];          /* eax ecx edx ebx esp ebp esi edi */
-    uint32_t fs_base;       /* guest address of the TEB */
-    uint32_t df;            /* direction flag */
-    uint32_t eflags_hi;     /* other eflags bits for pushfd/popfd */
+    uint32_t r[8];          /* 0x00..0x1F: eax ecx edx ebx esp ebp esi edi */
+    uint32_t fs_base;       /* 0x20: guest address of the TEB */
+    uint32_t df;            /* 0x24: direction flag */
+    uint32_t eflags_hi;     /* 0x28: other eflags bits for pushfd/popfd */
+    uint32_t top;           /* 0x2C: x87 stack top */
     /* x87 */
-    double st[8];
-    uint32_t top;
-    uint32_t c0, c1, c2, c3;
-    uint16_t fpu_cw;
-    uint16_t fpu_tag;
-    /* SSE */
-    Xmm xmm[8];
+    double st[8];           /* 0x30..0x6F */
+    uint32_t c0, c1, c2;    /* 0x70..0x7B */
+    uint16_t fpu_cw;        /* 0x7C */
+    uint16_t fpu_tag;       /* 0x7E */
+    /* SSE (exact 0x80..0xFF) */
+    Xmm xmm[8] __attribute__((aligned(16)));
+    uint32_t c3;
     uint32_t mxcsr;
     uint64_t mm[8];
     /* host-side per-thread data */
     void *thread;
 } CPU;
 
-extern uint8_t *MEM;
+extern uint8_t *MEM __attribute__((visibility("hidden")));
 
 typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
 typedef uint16_t __attribute__((aligned(1), may_alias)) u16u;
@@ -157,8 +161,9 @@ static inline uint16_t fstatus(CPU *c) {
                       (c->c1 << 9) | (c->c0 << 8));
 }
 static inline double fround(CPU *c, double v) {
-    switch ((c->fpu_cw >> 10) & 3) {
-    case 0: return nearbyint(v);
+    uint32_t rc = (c->fpu_cw >> 10) & 3u;
+    if (__builtin_expect(rc == 0, 1)) return nearbyint(v);
+    switch (rc) {
     case 1: return floor(v);
     case 2: return ceil(v);
     default: return trunc(v);

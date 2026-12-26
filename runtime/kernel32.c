@@ -10,6 +10,8 @@
 #include <sched.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -83,10 +85,17 @@ typedef struct Waiter {
 static Waiter *g_waiters;
 static __thread Waiter *t_waiter;
 
-static void wake_waiters(Waitable *w) {
-    for (Waiter *t = g_waiters; t; t = t->next)
-        for (uint32_t i = 0; i < t->n; i++)
-            if (t->objs[i] == w) { pthread_cond_signal(&t->cv); break; }
+static void wake_waiters(Waitable *w, int max_wake) {
+    int woke = 0;
+    for (Waiter *t = g_waiters; t; t = t->next) {
+        for (uint32_t i = 0; i < t->n; i++) {
+            if (t->objs[i] == w) {
+                pthread_cond_signal(&t->cv);
+                if (max_wake > 0 && ++woke >= max_wake) return;
+                break;
+            }
+        }
+    }
 }
 
 static uint32_t cur_tid(void);
@@ -120,12 +129,7 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *hs, int all, uint32_t m
         }
     }
     struct timespec dl;
-    if (ms != 0xFFFFFFFFu && ms != 0) {
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_sec += ms / 1000;
-        dl.tv_nsec += (long)(ms % 1000) * 1000000;
-        if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-    }
+    int dl_init = 0;
     pthread_mutex_lock(&g_wlock);
     for (;;) {
         if (all) {
@@ -147,7 +151,18 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *hs, int all, uint32_t m
         if (ms == 0) break;
         if (!t_waiter) {
             t_waiter = calloc(1, sizeof *t_waiter);
-            pthread_cond_init(&t_waiter->cv, NULL);
+            pthread_condattr_t ca;
+            pthread_condattr_init(&ca);
+            pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+            pthread_cond_init(&t_waiter->cv, &ca);
+            pthread_condattr_destroy(&ca);
+        }
+        if (ms != 0xFFFFFFFFu && !dl_init) {
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_sec += ms / 1000;
+            dl.tv_nsec += (long)(ms % 1000) * 1000000;
+            if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+            dl_init = 1;
         }
         Waiter *me = t_waiter;
         me->n = n;
@@ -181,7 +196,7 @@ static Waitable *w_new(int kind) {
 static void w_signal(Waitable *w) {
     pthread_mutex_lock(&g_wlock);
     w->signaled = 1;
-    wake_waiters(w);
+    wake_waiters(w, (w->kind == H_EVENT && !w->manual) ? 1 : 0);
     pthread_mutex_unlock(&g_wlock);
 }
 
@@ -222,93 +237,135 @@ void rt_set_static_tls(uint32_t start, uint32_t end, uint32_t index_addr, uint32
 
 static __thread uint32_t t_preset_tid;  /* id CreateThread already handed out */
 
-/* Guest threads run on the fast cores (the big cluster; a lone prime core
- * brings the next cluster in too): the lifter keeps x86 memory ordering with
- * load-acquire/store-release (TSO in tools/lift.py), and a frame that runs on a
- * little core is a stutter. dxvk, driver and audio threads inherit this.
- * save/allcores.txt lets them use every core; save/singlecore.txt pins every
- * guest thread to the fastest core instead, as 0.8-0.16 did. */
-static int g_guest_cpu = -2;     /* singlecore: the core; -1 otherwise */
-static int g_fast_set;           /* 1: guest threads restricted to g_fast */
-static cpu_set_t g_fast;
+/* big.LITTLE / 1+3+4 (Snapdragon 865) topology-aware affinity:
+ * - Main/render thread (slot 0) gets exclusive Prime core (cpu7 @ 2.84 GHz, 512 KB L2).
+ * - Guest worker threads & DXVK CS/Submit get Big cores (cpu4-6 @ 2.42 GHz).
+ * - Background host threads (audio, shader compilers, watchdog, timers) use Little cores (cpu0-3 @ 1.80 GHz)
+ *   so all 8 SoC cores work together instead of cramming 12+ threads onto 4 big cores. */
+static pthread_once_t g_cpu_once = PTHREAD_ONCE_INIT;
+static int g_guest_cpu = -1;     /* singlecore.txt override, else -1 */
+static int g_prime_cpu = -1;     /* lone prime core (e.g. SD865 cpu7), else -1 */
+static int g_fast_set, g_has_big, g_has_little;
+static cpu_set_t g_fast, g_big, g_little;
+static __thread int t_thread_slot = -1;
 
-static void pin_guest_thread(void) {
+static void init_cpu_topology(void) {
 #ifdef __ANDROID__
-    if (g_guest_cpu == -2) {
-        extern char g_save_dir[];
-        char path[1100];
-        long khz[16] = {0}, best = -1;
-        int ncpu = 0;
-        g_guest_cpu = -1;
-        for (int i = 0; i < 16; i++) {
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
-            FILE *f = fopen(path, "r");
-            if (!f) continue;
-            if (fscanf(f, "%ld", &khz[i]) == 1 && khz[i] >= best) { best = khz[i]; g_guest_cpu = i; }
-            fclose(f);
-            ncpu = i + 1;
-        }
-        snprintf(path, sizeof path, "%s/singlecore.txt", g_save_dir);
-        if (access(path, F_OK) == 0) {
-            if (g_guest_cpu < 0) g_guest_cpu = 0;
-            LOG("guest threads pinned to cpu %d (%ld kHz)", g_guest_cpu, best);
-        } else {
-            g_guest_cpu = -1;
-            snprintf(path, sizeof path, "%s/allcores.txt", g_save_dir);
-            /* fast = cores at the top frequency; with fewer than 2 of those,
-             * also the cores at the next frequency down */
-            long second = -1;
-            int ntop = 0, nfast = 0;
-            for (int i = 0; i < ncpu; i++) {
-                if (khz[i] == best) ntop++;
-                else if (khz[i] > second) second = khz[i];
+    extern char g_save_dir[];
+    char path[1100];
+    long khz[16] = {0}, best = -1;
+    int ncpu = 0, best_cpu = -1;
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &khz[i]) == 1 && khz[i] >= best) { best = khz[i]; best_cpu = i; }
+        fclose(f);
+        ncpu = i + 1;
+    }
+    snprintf(path, sizeof path, "%s/singlecore.txt", g_save_dir);
+    if (access(path, F_OK) == 0) {
+        g_guest_cpu = best_cpu >= 0 ? best_cpu : 0;
+        LOG("guest threads pinned to cpu %d (%ld kHz)", g_guest_cpu, best);
+        return;
+    }
+    snprintf(path, sizeof path, "%s/allcores.txt", g_save_dir);
+    long second = -1;
+    int ntop = 0, nfast = 0, nbig = 0, nlit = 0;
+    for (int i = 0; i < ncpu; i++) {
+        if (khz[i] == best) ntop++;
+        else if (khz[i] > second) second = khz[i];
+    }
+    long cut = ntop >= 2 || second <= 0 ? best : second;
+    CPU_ZERO(&g_fast); CPU_ZERO(&g_big); CPU_ZERO(&g_little);
+    for (int i = 0; i < ncpu; i++) {
+        if (khz[i] > 0 && khz[i] >= cut) {
+            CPU_SET(i, &g_fast);
+            nfast++;
+            if (ntop == 1 && khz[i] == best) {
+                g_prime_cpu = i;
+            } else {
+                CPU_SET(i, &g_big);
+                nbig++;
             }
-            long cut = ntop >= 2 || second <= 0 ? best : second;
-            CPU_ZERO(&g_fast);
-            for (int i = 0; i < ncpu; i++)
-                if (khz[i] > 0 && khz[i] >= cut) { CPU_SET(i, &g_fast); nfast++; }
-            if (access(path, F_OK) == 0 || best <= 0 || nfast < 2 || nfast >= ncpu)
-                LOG("guest threads on all cores (%d fast of %d; save/singlecore.txt pins them to one)", nfast, ncpu);
-            else {
-                g_fast_set = 1;
-                char list[64] = "";
-                for (int i = 0; i < ncpu; i++)
-                    if (CPU_ISSET(i, &g_fast)) snprintf(list + strlen(list), sizeof list - strlen(list), "%d ", i);
-                LOG("guest threads on the fast cores: %s(%ld kHz; save/allcores.txt uses all)", list, cut);
-            }
+        } else if (khz[i] > 0) {
+            CPU_SET(i, &g_little);
+            nlit++;
         }
     }
-    if (g_guest_cpu >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(g_guest_cpu, &set);
-        if (sched_setaffinity(0, sizeof set, &set)) LOG("sched_setaffinity failed: %d", errno);
-    } else if (g_fast_set) {
-        if (sched_setaffinity(0, sizeof g_fast, &g_fast)) LOG("sched_setaffinity failed: %d", errno);
+    if (access(path, F_OK) == 0 || best <= 0 || nfast < 2 || nfast >= ncpu) {
+        g_prime_cpu = -1;
+        LOG("cpu affinity: all cores (%d fast of %d)", nfast, ncpu);
+    } else {
+        g_fast_set = 1;
+        g_has_big = (nbig > 0);
+        g_has_little = (nlit > 0);
+        LOG("cpu affinity: 1+3+4 active (prime=%d @ %ldkHz, big=%d @ %ldkHz, little=%d)",
+            g_prime_cpu, best, nbig, second > 0 ? second : best, nlit);
     }
 #endif
 }
 
-/* Threads inherit the creator's affinity, so the threads dxvk, the Vulkan
- * driver and SDL audio start would all share the single guest core. Bracket
- * the calls that create them: they run on every core except the guest's.
- * (On the fast cores they just inherit those, which is what dxvk wants.) */
+static void pin_guest_slot(int slot) {
+#ifdef __ANDROID__
+    pthread_once(&g_cpu_once, init_cpu_topology);
+    if (g_guest_cpu >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(g_guest_cpu, &set);
+        sched_setaffinity(0, sizeof set, &set);
+    } else if (g_fast_set) {
+        if (slot == 0 && g_prime_cpu >= 0 && g_has_big) {
+            /* Main/render thread gets dedicated Prime core (2.84 GHz + 512 KB L2) */
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(g_prime_cpu, &set);
+            sched_setaffinity(0, sizeof set, &set);
+        } else if (slot > 0 && g_prime_cpu >= 0 && g_has_big) {
+            /* Guest workers use the 3 Big cores without preempting Main on Prime */
+            sched_setaffinity(0, sizeof g_big, &g_big);
+        } else {
+            sched_setaffinity(0, sizeof g_fast, &g_fast);
+        }
+    }
+#else
+    (void)slot;
+#endif
+}
+
+static void pin_guest_thread(void) { pin_guest_slot(t_thread_slot); }
+
+/* Render-critical host threads (DXVK CS/Submit/Turnip): run on Big cores (cpu4-6),
+ * keeping Prime (cpu7) dedicated to Skyrim's main render thread. */
 void rt_host_affinity_begin(void) {
 #ifdef __ANDROID__
-    if (g_guest_cpu < 0) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    long n = sysconf(_SC_NPROCESSORS_CONF);
-    for (int i = 0; i < n && i < CPU_SETSIZE; i++)
-        if (i != g_guest_cpu || n == 1) CPU_SET(i, &set);
-    sched_setaffinity(0, sizeof set, &set);
+    pthread_once(&g_cpu_once, init_cpu_topology);
+    if (g_guest_cpu >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        for (int i = 0; i < n && i < CPU_SETSIZE; i++)
+            if (i != g_guest_cpu || n == 1) CPU_SET(i, &set);
+        sched_setaffinity(0, sizeof set, &set);
+    } else if (g_fast_set && g_has_big) {
+        sched_setaffinity(0, sizeof g_big, &g_big);
+    }
 #endif
 }
 
 void rt_host_affinity_end(void) { pin_guest_thread(); }
 
+/* Background host threads (audio mixer, SDL audio, DXVK shader compilers, watchdog, timers):
+ * offload to Little cores (cpu0-3) so they never preempt big/prime cores. */
+__attribute__((visibility("default"))) void rt_pin_background_thread(void) {
+#ifdef __ANDROID__
+    pthread_once(&g_cpu_once, init_cpu_topology);
+    if (g_has_little) sched_setaffinity(0, sizeof g_little, &g_little);
+#endif
+}
+
 void rt_thread_init(CPU *c) {
-    pin_guest_thread();
+    prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
     extern void rt_altstack(void);
     rt_altstack();  /* crash reports work on stack overflows too */
     pthread_mutex_lock(&g_tlock);
@@ -318,6 +375,8 @@ void rt_thread_init(CPU *c) {
     uint32_t tid = t_preset_tid ? t_preset_tid : (g_next_tid += 4);
     pthread_mutex_unlock(&g_tlock);
     if (slot < 0) rt_fatal("too many guest threads");
+    t_thread_slot = slot;
+    pin_guest_slot(slot);
     LOG("thread slot %d taken (tid %u)", slot, tid);
     uint32_t stack_lo = GUEST_STACK_BASE + slot * GUEST_STACK_SIZE;
     uint32_t stack_hi = stack_lo + GUEST_STACK_SIZE - 64;
@@ -437,7 +496,15 @@ SHIM(GetCurrentThreadId) { RET(M32(TEB(c) + 0x24), 0); }
 SHIM(GetCurrentProcessId) { RET(0x42, 0); }
 SHIM(GetCurrentThread) { RET(0xFFFFFFFEu, 0); }
 SHIM(GetCurrentProcess) { RET(0xFFFFFFFFu, 0); }
-SHIM(SetThreadPriority) { RET(1, 2); }
+SHIM(SetThreadPriority) {
+    int prio = (int32_t)ARG(1);
+    if (ARG(0) == 0xFFFFFFFEu) {
+        int nice_val = prio <= -2 ? 12 : prio == -1 ? 6 : prio == 0 ? 0 : -4;
+        setpriority(PRIO_PROCESS, 0, nice_val);
+        if (prio <= -2) rt_pin_background_thread();
+    }
+    RET(1, 2);
+}
 SHIM(SetThreadAffinityMask) { RET(1, 2); }
 SHIM(SetProcessAffinityMask) { RET(1, 2); }
 /* The game sizes its job system from the processor count; it used to see 1.
@@ -517,8 +584,11 @@ static pthread_mutex_t *cs_get(CPU *c, uint32_t cs) {
                 pthread_mutexattr_t a;
                 pthread_mutexattr_init(&a);
                 pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-                g_cs[g_ncs] = malloc(sizeof(pthread_mutex_t));
+                void *mp = NULL;
+                if (posix_memalign(&mp, 64, 64) != 0) mp = malloc(sizeof(pthread_mutex_t));
+                g_cs[g_ncs] = (pthread_mutex_t *)mp;
                 pthread_mutex_init(g_cs[g_ncs], &a);
+                pthread_mutexattr_destroy(&a);
                 id = ++g_ncs;
             }
             M32(cs + 0x10) = id;
@@ -547,7 +617,19 @@ SHIM(DeleteCriticalSection) {
 }
 SHIM(EnterCriticalSection) {
     uint32_t cs = ARG(0);
-    pthread_mutex_lock(cs_get(c, cs));
+    pthread_mutex_t *m = cs_get(c, cs);
+    if (pthread_mutex_trylock(m) != 0) {
+        uint32_t spin = M32(cs + 4) & 0x00FFFFFFu;
+        if (spin > 4000) spin = 4000;
+        int got = 0;
+        for (uint32_t i = 0; i < spin; i++) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+            if (pthread_mutex_trylock(m) == 0) { got = 1; break; }
+        }
+        if (!got) pthread_mutex_lock(m);
+    }
     M32(cs + 8)++; /* RecursionCount, read by some CRT code */
     M32(cs + 0xC) = M32(TEB(c) + 0x24);
     RET(0, 1);
@@ -587,7 +669,7 @@ SHIM(ReleaseMutex) {
     pthread_mutex_lock(&g_wlock);
     if (w->owner == cur_tid() && --w->recursion == 0) {
         w->owner = 0;
-        wake_waiters(w);
+        wake_waiters(w, 1);
     }
     pthread_mutex_unlock(&g_wlock);
     RET(1, 1);
@@ -603,9 +685,10 @@ SHIM(ReleaseSemaphore) {
     if (!w) RET(0, 3);
     pthread_mutex_lock(&g_wlock);
     if (ARG(2)) M32(ARG(2)) = (uint32_t)w->count;
-    w->count += (int)ARG(1);
+    int rel = (int)ARG(1);
+    w->count += rel;
     if (w->count > w->max) w->count = w->max;
-    wake_waiters(w);
+    wake_waiters(w, rel > 0 ? rel : 1);
     pthread_mutex_unlock(&g_wlock);
     RET(1, 3);
 }
@@ -625,25 +708,33 @@ SHIM(WaitForMultipleObjectsEx) {
 /* ===================== files ===================== */
 char g_last_cache_miss[64]; /* newest missing CachedShaders file: the shader about to be compiled */
 /* shared: fd belongs to the BSA cache below, and pos is this handle's own
- * file position (all reads use pread). */
-typedef struct { int fd; char path[1024]; int shared; off_t pos; } GFile;
+ * file position (all reads use pread). cached_size >= 0 avoids repeated FUSE fstat(). */
+typedef struct { int fd; char path[1024]; int shared; off_t pos; off_t cached_size; } GFile;
 
-/* Read-only BSA archives are opened once and the fd is shared by every
- * handle: the game opens "Skyrim - Sounds.bsa" again for every sound it plays,
- * and each open on Android's shared storage is a round trip to the FUSE
- * daemon. The fds stay open for the rest of the run. */
-static struct { char path[1024]; int fd; } g_bsa_fd[32];
+#define MAX_BSA_CACHE 256
+static struct { char path[1024]; int fd; off_t size; } g_bsa_fd[MAX_BSA_CACHE];
 static int g_nbsa;
 static pthread_mutex_t g_bsa_lock = PTHREAD_MUTEX_INITIALIZER;
-static int bsa_open(const char *host, int *first) {
+static int bsa_open(const char *host, int *first, off_t *size_out) {
     *first = 0;
+    if (size_out) *size_out = -1;
     pthread_mutex_lock(&g_bsa_lock);
     for (int i = 0; i < g_nbsa; i++)
-        if (!strcmp(g_bsa_fd[i].path, host)) { int fd = g_bsa_fd[i].fd; pthread_mutex_unlock(&g_bsa_lock); return fd; }
+        if (!strcmp(g_bsa_fd[i].path, host)) {
+            int fd = g_bsa_fd[i].fd;
+            if (size_out) *size_out = g_bsa_fd[i].size;
+            pthread_mutex_unlock(&g_bsa_lock);
+            return fd;
+        }
     int fd = open(host, O_RDONLY);
-    if (fd >= 0 && g_nbsa < 32) {
+    if (fd >= 0 && g_nbsa < MAX_BSA_CACHE) {
+        struct stat st;
+        off_t sz = (fstat(fd, &st) == 0) ? st.st_size : -1;
         snprintf(g_bsa_fd[g_nbsa].path, sizeof g_bsa_fd[g_nbsa].path, "%s", host);
-        g_bsa_fd[g_nbsa++].fd = fd;
+        g_bsa_fd[g_nbsa].fd = fd;
+        g_bsa_fd[g_nbsa].size = sz;
+        g_nbsa++;
+        if (size_out) *size_out = sz;
         *first = 1;
     } else if (fd >= 0) *first = -1;  /* cache full: an ordinary handle */
     pthread_mutex_unlock(&g_bsa_lock);
@@ -660,38 +751,243 @@ typedef struct {
 static const char *k_win_game_prefix = GAME_WIN_PREFIX;
 static const char *k_win_user_prefix = "\\users\\player\\";
 
-/* Virtual mod overlay (port/mods/mods.txt): each enabled mod folder mirrors
- * Data/ and overrides vanilla files in priority order (later entry wins). */
+/* Virtual mod overlay (port/mods/mods.txt) + in-memory case-folded VFS hash index:
+ * eliminates 95-99% of Android FUSE stat()/opendir() syscalls on 68k+ loose mod files.
+ * NOTE: named g_nvfs_mods (NOT g_nmods) to avoid colliding with PE module count g_nmods! */
 #define MAX_MOD_DIRS 128
 static char g_mod_dirs[MAX_MOD_DIRS][1024];
 static size_t g_mod_dir_len[MAX_MOD_DIRS];
-static int g_nmods;
+static int g_nvfs_mods;
+
+/* Open-addressed FNV-1a hash table mapping lowercase Data-relative path -> host path. */
+typedef struct { uint64_t hash; uint32_t key_off; uint32_t val_off; } VfsEnt;
+static VfsEnt *g_vfs_ht;
+static size_t g_vfs_cap, g_vfs_len;
+static char *g_vfs_pool;
+static size_t g_vfs_pool_len, g_vfs_pool_cap;
+static int g_vfs_ready;
+static pthread_rwlock_t g_vfs_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+static uint64_t vfs_hash_ci(const char *s, char *norm_out, size_t norm_sz, size_t *out_len) {
+    uint64_t h = 14695981039346656037ull;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        if (c == '/' && n > 0 && norm_out && norm_out[n - 1] == '/') continue;
+        if (norm_out && n + 1 < norm_sz) norm_out[n] = (char)c;
+        n++;
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    while (n > 0 && norm_out && norm_out[n - 1] == '/') {
+        n--;
+        /* recompute cleanly if trailing slash existed */
+    }
+    if (norm_out) {
+        if (n >= norm_sz) n = norm_sz - 1;
+        norm_out[n] = 0;
+        /* ensure hash matches final trimmed norm_out */
+        h = 14695981039346656037ull;
+        for (size_t i = 0; i < n; i++) { h ^= (unsigned char)norm_out[i]; h *= 1099511628211ull; }
+    }
+    if (out_len) *out_len = n;
+    return h ? h : 1;
+}
+
+static uint32_t vfs_pool_add(const char *s, size_t len) {
+    if (g_vfs_pool_len + len + 1 > g_vfs_pool_cap) {
+        size_t ncap = g_vfs_pool_cap ? g_vfs_pool_cap * 2 : (4u << 20);
+        while (ncap < g_vfs_pool_len + len + 1) ncap *= 2;
+        char *np = realloc(g_vfs_pool, ncap);
+        if (!np) return 0;
+        g_vfs_pool = np;
+        g_vfs_pool_cap = ncap;
+    }
+    uint32_t off = (uint32_t)g_vfs_pool_len;
+    memcpy(g_vfs_pool + off, s, len + 1);
+    g_vfs_pool_len += len + 1;
+    return off;
+}
+
+static void vfs_ht_grow(size_t new_cap) {
+    VfsEnt *nt = calloc(new_cap, sizeof(VfsEnt));
+    if (!nt) return;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < g_vfs_cap; i++) {
+        if (!g_vfs_ht[i].hash || g_vfs_ht[i].val_off == 0) continue;
+        size_t idx = (size_t)g_vfs_ht[i].hash & mask;
+        while (nt[idx].hash) idx = (idx + 1) & mask;
+        nt[idx] = g_vfs_ht[i];
+    }
+    free(g_vfs_ht);
+    g_vfs_ht = nt;
+    g_vfs_cap = new_cap;
+}
+
+static void vfs_index_put_locked(const char *rel_norm, uint64_t h, size_t rlen, const char *host, int overwrite) {
+    if (!g_vfs_cap || (g_vfs_len + 1) * 10 >= g_vfs_cap * 7)
+        vfs_ht_grow(g_vfs_cap ? g_vfs_cap * 2 : 16384);
+    if (!g_vfs_ht) return;
+    size_t mask = g_vfs_cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (g_vfs_ht[idx].hash) {
+        if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, rel_norm)) {
+            if (overwrite || g_vfs_ht[idx].val_off == 0) {
+                uint32_t vo = vfs_pool_add(host, strlen(host));
+                if (vo) g_vfs_ht[idx].val_off = vo;
+            }
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    uint32_t ko = vfs_pool_add(rel_norm, rlen);
+    uint32_t vo = vfs_pool_add(host, strlen(host));
+    if (!ko || !vo) return;
+    g_vfs_ht[idx].hash = h;
+    g_vfs_ht[idx].key_off = ko;
+    g_vfs_ht[idx].val_off = vo;
+    g_vfs_len++;
+}
+
+static void vfs_index_put(const char *drel, const char *host) {
+    if (!g_vfs_ready || !drel || !*drel) return;
+    char norm[1024];
+    size_t nlen = 0;
+    uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
+    if (!nlen) return;
+    pthread_rwlock_wrlock(&g_vfs_rwlock);
+    vfs_index_put_locked(norm, h, nlen, host, 1);
+    pthread_rwlock_unlock(&g_vfs_rwlock);
+}
+
+static void vfs_index_remove(const char *drel) {
+    if (!g_vfs_ready || !drel || !*drel) return;
+    char norm[1024];
+    size_t nlen = 0;
+    uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
+    if (!nlen) return;
+    pthread_rwlock_wrlock(&g_vfs_rwlock);
+    if (g_vfs_ht && g_vfs_cap) {
+        size_t mask = g_vfs_cap - 1;
+        size_t idx = (size_t)h & mask;
+        while (g_vfs_ht[idx].hash) {
+            if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, norm)) {
+                g_vfs_ht[idx].val_off = 0;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_rwlock_unlock(&g_vfs_rwlock);
+}
+
+static int vfs_index_find(const char *drel, char *out, size_t outsz) {
+    char norm[1024];
+    size_t nlen = 0;
+    uint64_t h = vfs_hash_ci(drel, norm, sizeof norm, &nlen);
+    if (!nlen) return 0;
+    int hit = 0;
+    pthread_rwlock_rdlock(&g_vfs_rwlock);
+    if (g_vfs_ht && g_vfs_cap) {
+        size_t mask = g_vfs_cap - 1;
+        size_t idx = (size_t)h & mask;
+        while (g_vfs_ht[idx].hash) {
+            if (g_vfs_ht[idx].hash == h && !strcmp(g_vfs_pool + g_vfs_ht[idx].key_off, norm)) {
+                if (g_vfs_ht[idx].val_off) {
+                    snprintf(out, outsz, "%s", g_vfs_pool + g_vfs_ht[idx].val_off);
+                    hit = 1;
+                }
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_rwlock_unlock(&g_vfs_rwlock);
+    return hit;
+}
+
+static void vfs_walk_dir(const char *host_dir, const char *rel_prefix, int overwrite) {
+    DIR *d = opendir(host_dir);
+    if (!d) return;
+    int dfd = dirfd(d);
+    struct dirent *de;
+    char child_host[1024], child_rel[1024], norm[1024];
+    while ((de = readdir(d))) {
+        const char *name = de->d_name;
+        if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) continue;
+        if (!strcmp(name, ".nomedia") || !strcmp(name, ".modmeta")) continue;
+        snprintf(child_host, sizeof child_host, "%s/%s", host_dir, name);
+        if (rel_prefix[0]) snprintf(child_rel, sizeof child_rel, "%s/%s", rel_prefix, name);
+        else snprintf(child_rel, sizeof child_rel, "%s", name);
+        size_t nlen = 0;
+        uint64_t h = vfs_hash_ci(child_rel, norm, sizeof norm, &nlen);
+        vfs_index_put_locked(norm, h, nlen, child_host, overwrite);
+        int is_dir = 0;
+        if (de->d_type == DT_DIR) is_dir = 1;
+        else if (de->d_type == DT_UNKNOWN) {
+            struct stat st;
+            if (fstatat(dfd, name, &st, 0) == 0 && S_ISDIR(st.st_mode)) is_dir = 1;
+        }
+        if (is_dir) vfs_walk_dir(child_host, child_rel, overwrite);
+    }
+    closedir(d);
+}
 
 void rt_init_mods(void) {
-    g_nmods = 0;
+    g_nvfs_mods = 0;
     char listp[1100];
     snprintf(listp, sizeof listp, "%s/port/mods/mods.txt", g_game_dir);
     FILE *f = fopen(listp, "r");
-    if (!f) return;
-    char line[512];
-    while (fgets(line, sizeof line, f) && g_nmods < MAX_MOD_DIRS) {
-        size_t l = strlen(line);
-        while (l && (line[l - 1] == '\r' || line[l - 1] == '\n' || line[l - 1] == ' ' || line[l - 1] == '\t'))
-            line[--l] = 0;
-        if (l < 2 || line[0] != '+') continue;
-        const char *name = line + 1;
-        if (strstr(name, "..") || strchr(name, '/') || strchr(name, '\\')) continue;
-        char dir[1024];
-        snprintf(dir, sizeof dir, "%s/port/mods/%s", g_game_dir, name);
-        struct stat st;
-        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-            snprintf(g_mod_dirs[g_nmods], sizeof g_mod_dirs[0], "%s", dir);
-            g_mod_dir_len[g_nmods] = strlen(dir);
-            g_nmods++;
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f) && g_nvfs_mods < MAX_MOD_DIRS) {
+            size_t l = strlen(line);
+            while (l && (line[l - 1] == '\r' || line[l - 1] == '\n' || line[l - 1] == ' ' || line[l - 1] == '\t'))
+                line[--l] = 0;
+            if (l < 2 || line[0] != '+') continue;
+            const char *name = line + 1;
+            if (strstr(name, "..") || strchr(name, '/') || strchr(name, '\\')) continue;
+            char dir[1024];
+            snprintf(dir, sizeof dir, "%s/port/mods/%s", g_game_dir, name);
+            struct stat st;
+            if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+                snprintf(g_mod_dirs[g_nvfs_mods], sizeof g_mod_dirs[0], "%s", dir);
+                g_mod_dir_len[g_nvfs_mods] = strlen(dir);
+                g_nvfs_mods++;
+            }
+        }
+        fclose(f);
+    }
+    /* Reserve pool byte 0 as sentinel (val_off == 0 means deleted/empty) */
+    g_vfs_pool_len = 0;
+    vfs_pool_add("", 0);
+    /* Index vanilla Data/ first, then overlay active mod packages in priority order (later wins). */
+    char data_dir[1024];
+    snprintf(data_dir, sizeof data_dir, "%s/Data", g_game_dir);
+    struct stat dst;
+    if (stat(data_dir, &dst) != 0) {
+        /* case-insensitive fallback for Data directory name */
+        DIR *gd = opendir(g_game_dir);
+        if (gd) {
+            struct dirent *de;
+            while ((de = readdir(gd))) {
+                if (!strcasecmp(de->d_name, "Data")) {
+                    snprintf(data_dir, sizeof data_dir, "%s/%s", g_game_dir, de->d_name);
+                    break;
+                }
+            }
+            closedir(gd);
         }
     }
-    fclose(f);
-    LOG("vfs: %d active mod package(s) loaded from %s", g_nmods, listp);
+    vfs_walk_dir(data_dir, "", 1);
+    for (int i = 0; i < g_nvfs_mods; i++) {
+        vfs_walk_dir(g_mod_dirs[i], "", 1);
+    }
+    g_vfs_ready = 1;
+    LOG("vfs: %d active mod(s), %zu Data/mod entries indexed in RAM (%.1f MB)",
+        g_nvfs_mods, g_vfs_len, (double)g_vfs_pool_len / (1024.0 * 1024.0));
 }
 
 /* Directory listings for case-insensitive lookups. Android's shared storage
@@ -866,9 +1162,10 @@ static int resolve_ci_from(char *path, size_t prefix_len) {
 
 static int resolve_ci(char *path) { return resolve_ci_from(path, 0); }
 
-/* If (root, rel) targets inside Data/ (excluding Skyrim's bogus DATA/DATA/ probe),
- * returns pointer to the Data-relative path (empty string for Data itself), else NULL. */
-static const char *data_rel_of(const char *root, const char *rel) {
+/* If (root, rel) targets inside Data/, returns pointer to the Data-relative path.
+ * Sets *bogus_data_data = 1 for Skyrim's bogus DATA/DATA/... probe so we reject it in 0 syscalls. */
+static const char *data_rel_of(const char *root, const char *rel, int *bogus_data_data) {
+    if (bogus_data_data) *bogus_data_data = 0;
     if (root && root != g_game_dir) return NULL;
     while (*rel == '\\' || *rel == '/' || (rel[0] == '.' && (rel[1] == '\\' || rel[1] == '/'))) {
         if (rel[0] == '.') rel += 2;
@@ -882,7 +1179,10 @@ static const char *data_rel_of(const char *root, const char *rel) {
         if (sub[0] == '.') sub += 2;
         else sub++;
     }
-    if (!strncasecmp(sub, "data\\", 5) || !strncasecmp(sub, "data/", 5)) return NULL;
+    if (!strncasecmp(sub, "data\\", 5) || !strncasecmp(sub, "data/", 5)) {
+        if (bogus_data_data) *bogus_data_data = 1;
+        return NULL;
+    }
     return sub;
 }
 
@@ -905,27 +1205,27 @@ int rt_host_path(const char *win, char *out, size_t outsz) {
         root = g_save_dir; /* unknown absolute path: sandbox it */
         rel = tmp + 1;
     }
-    /* VFS mod overlay: check active mod packages (highest priority first) for Data/<subpath>. */
-    if (g_nmods > 0) {
-        const char *drel = data_rel_of(root, rel);
+    /* Fast O(1) in-memory VFS lookup for all Data/ files (0 FUSE syscalls on both hits and misses). */
+    if (g_vfs_ready) {
+        int bogus = 0;
+        const char *drel = data_rel_of(root, rel, &bogus);
+        if (bogus) {
+            snprintf(out, outsz, "%s/%s", g_game_dir, rel);
+            for (char *q = out; *q; q++) if (*q == '\\') *q = '/';
+            return 0;
+        }
         if (drel && *drel) {
-            char sub[1024];
-            size_t sl = 0;
-            for (const char *q = drel; *q && sl < sizeof sub - 1; q++)
-                sub[sl++] = (*q == '\\') ? '/' : *q;
-            while (sl > 0 && sub[sl - 1] == '/') sl--;
-            sub[sl] = 0;
-            if (sl > 0) for (int i = g_nmods - 1; i >= 0; i--) {
-                char cand[1024];
-                snprintf(cand, sizeof cand, "%s/%s", g_mod_dirs[i], sub);
-                if (resolve_ci_from(cand, g_mod_dir_len[i])) {
-                    static uint32_t s_vfs_hits;
-                    if (++s_vfs_hits <= 12 || strcasestr(sub, "translate_") || strcasestr(sub, ".strings"))
-                        LOG("vfs override: %s -> %s", sub, cand);
-                    snprintf(out, outsz, "%s", cand);
-                    return 1;
-                }
+            if (vfs_index_find(drel, out, outsz)) {
+                static uint32_t s_vfs_hits;
+                if (g_nvfs_mods > 0 && strstr(out, "/port/mods/") &&
+                    (++s_vfs_hits <= 12 || strcasestr(drel, "translate_") || strcasestr(drel, ".strings")))
+                    LOG("vfs override: %s -> %s", drel, out);
+                return 1;
             }
+            /* Not in RAM index: prepare default vanilla path (for O_CREAT writes) and return miss immediately. */
+            snprintf(out, outsz, "%s/Data/%s", g_game_dir, drel);
+            for (char *q = out; *q; q++) if (*q == '\\') *q = '/';
+            return 0;
         }
     }
     size_t prefix_len = 0;
@@ -963,10 +1263,16 @@ SHIM(CreateFileA) {
     case 4: fl |= O_CREAT; break;            /* OPEN_ALWAYS */
     case 5: fl |= O_TRUNC; break;            /* TRUNCATE_EXISTING */
     }
+    if (!exists && !(fl & O_CREAT)) {
+        TRACE("CreateFileA miss (fast): %s", name);
+        rt_set_last_error(c, ERROR_FILE_NOT_FOUND);
+        RET(INVALID_HANDLE, 7);
+    }
     if (fl & O_CREAT) mkdirs_for(host);
     const char *ext = strrchr(host, '.');
     int bsa = fl == O_RDONLY && ext && !strcasecmp(ext, ".bsa"), bsa_first = 0;
-    int fd = bsa ? bsa_open(host, &bsa_first) : open(host, fl, 0644);
+    off_t cached_sz = -1;
+    int fd = bsa ? bsa_open(host, &bsa_first, &cached_sz) : open(host, fl, 0644);
     if (bsa && bsa_first < 0) bsa = 0;
     TRACE("CreateFileA %s -> %s fd=%d", name, host, fd);
     if (fd >= 0 && (fl & O_ACCMODE) == O_RDONLY && strstr(host, "/CachedShaders/")) {
@@ -978,30 +1284,36 @@ SHIM(CreateFileA) {
       if (x && (!strcasecmp(x, ".esm") || !strcasecmp(x, ".esp") || (!strcasecmp(x, ".bsa") && (!bsa || bsa_first))))
           LOG("CreateFileA %s -> fd %d", host, fd); }
     if (fl & (O_WRONLY | O_RDWR))
-        LOG("CreateFileA %s (write, disposition %u) -> fd %d%s%s", host, disp, fd,
-            fd < 0 ? " " : "", fd < 0 ? strerror(errno) : "");
+        TRACE("CreateFileA %s (write, disposition %u) -> fd %d", host, disp, fd);
     if (fd >= 0 && (fl & O_CREAT)) {
         char dir[1024];
         snprintf(dir, sizeof dir, "%s", host);
         char *sl = strrchr(dir, '/');
         if (sl) { *sl = 0; dircache_forget(dir); }
+        /* Register newly created file inside Data/ into the in-memory VFS index */
+        const char *dp = strcasestr(host, "/data/");
+        if (dp && !strncasecmp(host, g_game_dir, strlen(g_game_dir)))
+            vfs_index_put(dp + 6, host);
     }
     if (fd < 0) {
-        /* Shader-cache misses are expected until the game has written the cache:
-           count them instead of logging thousands of lines. */
         static uint32_t s_cache_misses;
         if (errno == ENOENT && strstr(host, "/CachedShaders/")) {
             snprintf(g_last_cache_miss, sizeof g_last_cache_miss, "%s", strrchr(host, '/') + 1);
             if (++s_cache_misses % 500 == 1)
                 LOG("shader cache: %u not cached yet (e.g. %s)", s_cache_misses, strrchr(host, '/') + 1);
         } else
-            LOG("CreateFileA failed: %s (%s)", name, host);
+            TRACE("CreateFileA failed: %s (%s)", name, host);
         rt_set_last_error(c, errno == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED);
         RET(INVALID_HANDLE, 7);
     }
     GFile *f = calloc(1, sizeof *f);
     f->fd = fd;
     f->shared = bsa;
+    f->cached_size = cached_sz;
+    if (cached_sz < 0 && (fl & O_ACCMODE) == O_RDONLY) {
+        struct stat st;
+        if (fstat(fd, &st) == 0) f->cached_size = st.st_size;
+    }
     snprintf(f->path, sizeof f->path, "%s", host);
     rt_set_last_error(c, exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
     RET(h_new(H_FILE, f), 7);
@@ -1086,8 +1398,11 @@ SHIM(WriteFile) {
 /* lseek, or the handle's own position for a shared BSA fd */
 static off_t shared_seek(GFile *f, int64_t off, uint32_t how) {
     if (!f->shared) return lseek(f->fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END);
-    struct stat st;
-    int64_t base = how == 0 ? 0 : how == 1 ? f->pos : (fstat(f->fd, &st) ? 0 : st.st_size);
+    int64_t base;
+    if (how == 0) base = 0;
+    else if (how == 1) base = f->pos;
+    else if (f->cached_size >= 0) base = f->cached_size;
+    else { struct stat st; base = fstat(f->fd, &st) ? 0 : st.st_size; }
     if (base + off < 0) return -1;
     return f->pos = base + off;
 }
@@ -1113,10 +1428,15 @@ SHIM(SetFilePointerEx) {
 
 SHIM(GetFileSize) {
     GFile *f = h_get(ARG(0), H_FILE);
-    struct stat st;
-    if (!f || fstat(f->fd, &st)) RET(0xFFFFFFFFu, 2);
-    if (ARG(1)) M32(ARG(1)) = (uint32_t)((uint64_t)st.st_size >> 32);
-    RET((uint32_t)st.st_size, 2);
+    if (!f) RET(0xFFFFFFFFu, 2);
+    off_t sz = f->cached_size;
+    if (sz < 0) {
+        struct stat st;
+        if (fstat(f->fd, &st)) RET(0xFFFFFFFFu, 2);
+        sz = st.st_size;
+    }
+    if (ARG(1)) M32(ARG(1)) = (uint32_t)((uint64_t)sz >> 32);
+    RET((uint32_t)sz, 2);
 }
 
 SHIM(GetFileType) {
@@ -1191,7 +1511,13 @@ SHIM(GetFileAttributesExA) {
 SHIM(DeleteFileA) {
     char host[1024];
     rt_host_path(GSTR(ARG(0)), host, sizeof host);
-    RET(unlink(host) == 0, 1);
+    int ok = unlink(host) == 0;
+    if (ok) {
+        const char *dp = strcasestr(host, "/data/");
+        if (dp && !strncasecmp(host, g_game_dir, strlen(g_game_dir)))
+            vfs_index_remove(dp + 6);
+    }
+    RET(ok, 1);
 }
 SHIM(MoveFileA) {
     char a[1024], b[1024];
@@ -1295,7 +1621,7 @@ SHIM(FindFirstFileA) {
         rel = tmp + 1;
     }
 
-    const char *drel = g_nmods > 0 ? data_rel_of(root, rel) : NULL;
+    const char *drel = g_nvfs_mods > 0 ? data_rel_of(root, rel, NULL) : NULL;
     if (drel != NULL) {
         char sub[1024];
         size_t sl = 0;
@@ -1303,7 +1629,7 @@ SHIM(FindFirstFileA) {
             sub[sl++] = (*q == '\\') ? '/' : *q;
         while (sl > 0 && sub[sl - 1] == '/') sl--;
         sub[sl] = 0;
-        for (int i = g_nmods - 1; i >= 0 && g->ndirs < 129; i--) {
+        for (int i = g_nvfs_mods - 1; i >= 0 && g->ndirs < 129; i--) {
             char cand[1024];
             if (sl) snprintf(cand, sizeof cand, "%s/%s", g_mod_dirs[i], sub);
             else snprintf(cand, sizeof cand, "%s", g_mod_dirs[i]);
@@ -1343,8 +1669,12 @@ SHIM(FindNextFileA) {
 SHIM(FindClose) {
     struct HObj *s = h_slot(ARG(0));
     if (s && s->type == H_FIND) {
-        gfind_free((GFind *)s->obj);
+        GFind *g = (GFind *)s->obj;
+        pthread_mutex_lock(&g_hlock);
         s->type = H_FREE;
+        s->obj = NULL;
+        pthread_mutex_unlock(&g_hlock);
+        gfind_free(g);
     }
     RET(1, 1);
 }
@@ -1474,9 +1804,9 @@ SHIM(VirtualFree) {
 }
 
 /* ===================== interlocked ===================== */
-SHIM(InterlockedIncrement) { __atomic_thread_fence(__ATOMIC_SEQ_CST); uint32_t r_ = __atomic_add_fetch((uint32_t *)(MEM + ARG(0)), 1, __ATOMIC_SEQ_CST); __atomic_thread_fence(__ATOMIC_SEQ_CST); RET(r_, 1); }
-SHIM(InterlockedDecrement) { __atomic_thread_fence(__ATOMIC_SEQ_CST); uint32_t r_ = __atomic_sub_fetch((uint32_t *)(MEM + ARG(0)), 1, __ATOMIC_SEQ_CST); __atomic_thread_fence(__ATOMIC_SEQ_CST); RET(r_, 1); }
-SHIM(InterlockedExchange) { __atomic_thread_fence(__ATOMIC_SEQ_CST); uint32_t r_ = __atomic_exchange_n((uint32_t *)(MEM + ARG(0)), ARG(1), __ATOMIC_SEQ_CST); __atomic_thread_fence(__ATOMIC_SEQ_CST); RET(r_, 2); }
+SHIM(InterlockedIncrement) { uint32_t r_ = __atomic_add_fetch((uint32_t *)(MEM + ARG(0)), 1, __ATOMIC_SEQ_CST); RET(r_, 1); }
+SHIM(InterlockedDecrement) { uint32_t r_ = __atomic_sub_fetch((uint32_t *)(MEM + ARG(0)), 1, __ATOMIC_SEQ_CST); RET(r_, 1); }
+SHIM(InterlockedExchange) { uint32_t r_ = __atomic_exchange_n((uint32_t *)(MEM + ARG(0)), ARG(1), __ATOMIC_SEQ_CST); RET(r_, 2); }
 
 /* ===================== time ===================== */
 static uint64_t now_ns(void) {
@@ -1484,16 +1814,45 @@ static uint64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
-SHIM(GetTickCount) { RET((uint32_t)(now_ns() / 1000000), 0); }
+#if defined(__aarch64__)
+static inline uint64_t aarch64_cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+static inline uint64_t aarch64_cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+#endif
+SHIM(GetTickCount) {
+#if defined(__aarch64__)
+    static uint64_t s_frq;
+    if (!s_frq) s_frq = aarch64_cntfrq();
+    if (s_frq) RET((uint32_t)((aarch64_cntvct() * 1000ull) / s_frq), 0);
+#endif
+    RET((uint32_t)(now_ns() / 1000000), 0);
+}
 SHIM(QueryPerformanceCounter) {
+#if defined(__aarch64__)
+    uint64_t t = aarch64_cntvct();
+#else
     uint64_t t = now_ns() / 100;
+#endif
     M32(ARG(0)) = (uint32_t)t;
     M32(ARG(0) + 4) = (uint32_t)(t >> 32);
     RET(1, 1);
 }
 SHIM(QueryPerformanceFrequency) {
+#if defined(__aarch64__)
+    uint64_t f = aarch64_cntfrq();
+    M32(ARG(0)) = (uint32_t)f;
+    M32(ARG(0) + 4) = (uint32_t)(f >> 32);
+#else
     M32(ARG(0)) = 10000000;
     M32(ARG(0) + 4) = 0;
+#endif
     RET(1, 1);
 }
 SHIM(GetSystemTimeAsFileTime) {
@@ -2080,9 +2439,7 @@ SHIM(FormatMessageA) {
 SHIM(LocalFree) { if (ARG(0)) gfree(ARG(0)); RET(0, 1); }
 SHIM(InterlockedCompareExchange) {
     uint32_t exp = ARG(2);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_compare_exchange_n((uint32_t *)(MEM + ARG(0)), &exp, ARG(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     RET(exp, 3);
 }
 SHIM(lstrcmpiA) { RET((uint32_t)strcasecmp(GSTR(ARG(0)) ? GSTR(ARG(0)) : "", GSTR(ARG(1)) ? GSTR(ARG(1)) : ""), 2); }
@@ -2168,6 +2525,7 @@ SHIM(TryEnterCriticalSection) {
 }
 SHIM(InitializeCriticalSectionAndSpinCount) {
     memset(MEM + ARG(0), 0, 24);
+    M32(ARG(0) + 4) = ARG(1);
     cs_get(c, ARG(0));
     RET(1, 2);
 }

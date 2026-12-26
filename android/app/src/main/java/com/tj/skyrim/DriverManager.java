@@ -358,6 +358,8 @@ public final class DriverManager {
         if (id == null || id.isEmpty() || id.contains("..") || id.contains("/")) return;
         deleteRecursive(new File(driversRoot(ctx), id));
         deleteRecursive(new File(new File(ctx.getCacheDir(), "mesa_cache"), id));
+        deleteRecursive(new File(new File(ctx.getNoBackupFilesDir(), "mesa_cache"), id));
+        deleteRecursive(new File(new File(ctx.getNoBackupFilesDir(), "dxvk_cache"), id));
     }
 
     /* Applies environment variables before native libs start Vulkan / DXVK in SkyrimActivity. */
@@ -373,15 +375,24 @@ public final class DriverManager {
             Os.setenv("SKYRIM_HOOK_LIB_DIR", hookDir, true);
             Os.setenv("SKYRIM_TMP_LIB_DIR", tmpPath, true);
             Os.setenv("SKYRIM_ADRENO_TURBO", turbo ? "1" : "0", true);
+            Os.setenv("DXVK_EXE_NAME", "TESV.exe", true);
 
             DriverInfo drv = findDriver(ctx, selectedId);
+            String cacheTag = (drv != null) ? drv.id : "system";
+            File persistRoot = ctx.getNoBackupFilesDir();
+            File dxvkCache = new File(new File(persistRoot, "dxvk_cache"), cacheTag);
+            dxvkCache.mkdirs();
+            Os.setenv("DXVK_STATE_CACHE_PATH", dxvkCache.getAbsolutePath(), true);
+            Os.setenv("SKYRIM_PIPELINE_CACHE_DIR", dxvkCache.getAbsolutePath(), true);
+
             if (drv != null) {
                 Os.setenv("SKYRIM_CUSTOM_DRIVER_DIR", drv.dirPath, true);
                 Os.setenv("SKYRIM_CUSTOM_DRIVER_NAME", drv.libraryName, true);
-                File cacheDir = new File(new File(ctx.getCacheDir(), "mesa_cache"), drv.id);
-                cacheDir.mkdirs();
-                Os.setenv("MESA_SHADER_CACHE_DIR", cacheDir.getAbsolutePath(), true);
+                File mesaCache = new File(new File(persistRoot, "mesa_cache"), drv.id);
+                mesaCache.mkdirs();
+                Os.setenv("MESA_SHADER_CACHE_DIR", mesaCache.getAbsolutePath(), true);
                 Os.setenv("MESA_SHADER_CACHE_DISABLE", "false", true);
+                Os.setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", true);
             } else {
                 Os.unsetenv("SKYRIM_CUSTOM_DRIVER_DIR");
                 Os.unsetenv("SKYRIM_CUSTOM_DRIVER_NAME");

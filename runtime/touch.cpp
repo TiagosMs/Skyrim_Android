@@ -213,8 +213,8 @@ extern "C" void touch_handle_event(const SDL_Event *e) {
 
 // ---------------------------------------------------------------- drawing
 namespace {
-IDirect3DTexture9 *g_tex;      // soft-edged disc
-IDirect3DStateBlock9 *g_state;
+IDirect3DTexture9 *g_tex;       // soft-edged disc
+IDirect3DTexture9 *g_font_tex;  // 128x16 crisp 5x7 glyph atlas for 1-quad/char FPS HUD
 
 struct Vtx { float x, y, z, rhw; uint32_t color; float u, v; };
 
@@ -285,6 +285,36 @@ const uint8_t *glyph_5x7(char c) {
     return nullptr;
 }
 
+static int glyph_atlas_idx(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c == 'F') return 10;
+    if (c == 'P') return 11;
+    if (c == 'S') return 12;
+    if (c == 'M') return 13;
+    if (c == '.') return 14;
+    return -1;
+}
+
+static void make_font_texture(IDirect3DDevice9 *d) {
+    const int W = 128, H = 16; // 16 cells of 8x16 (5x7 glyph at x+1, y+1)
+    if (FAILED(d->CreateTexture(W, H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_font_tex, nullptr))) return;
+    D3DLOCKED_RECT lr;
+    if (FAILED(g_font_tex->LockRect(0, &lr, nullptr, 0))) { g_font_tex->Release(); g_font_tex = nullptr; return; }
+    for (int y = 0; y < H; y++) memset((uint8_t *)lr.pBits + y * lr.Pitch, 0, W * 4);
+    const char *chars = "0123456789FPSM.";
+    for (int idx = 0; chars[idx]; idx++) {
+        const uint8_t *g = glyph_5x7(chars[idx]);
+        if (!g) continue;
+        int ox = idx * 8 + 1;
+        for (int r = 0; r < 7; r++) {
+            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (r + 1) * lr.Pitch);
+            for (int c = 0; c < 5; c++)
+                if (g[r] & (1 << (4 - c))) row[ox + c] = 0xFFFFFFFFu;
+        }
+    }
+    g_font_tex->UnlockRect(0);
+}
+
 void update_fps_stats() {
     static uint64_t last_ns = 0;
     static int frames = 0;
@@ -305,6 +335,8 @@ void update_fps_stats() {
 
 void draw_fps_overlay(IDirect3DDevice9 *d, float w, float h) {
     if (g_fps_mode != 1 && g_fps_mode != 2) return;
+    if (!g_font_tex) make_font_texture(d);
+    if (!g_font_tex) return;
     char text[32];
     if (g_fps_mode == 1) snprintf(text, sizeof text, "%d FPS", (int)(g_fps_val + 0.5f));
     else snprintf(text, sizeof text, "%d FPS %.1fMS", (int)(g_fps_val + 0.5f), g_ms_val);
@@ -318,62 +350,116 @@ void draw_fps_overlay(IDirect3DDevice9 *d, float w, float h) {
     float bx = (g_fps_corner == 1 || g_fps_corner == 3) ? margin : (w - bw - margin);
     float by = (g_fps_corner == 2 || g_fps_corner == 3) ? (h - bh - margin) : margin;
 
-    const int MAX_Q = 512;
-    Vtx fv[6 * MAX_Q];
-    int fn = 0;
-    // Dark translucent pill with crisp border
-    rect_px(fv, fn, MAX_Q, bx - 1, by - 1, bx + bw + 1, by + bh + 1, 0x902C313A);
-    rect_px(fv, fn, MAX_Q, bx, by, bx + bw, by + bh, 0xC8101318);
-
-    uint32_t col = g_fps_val >= 45.0f ? 0xFF8CD98A : g_fps_val >= 25.0f ? 0xFFE5C07B : 0xFFE06C75;
-    float cx = bx + pad_x, cy = by + pad_y;
-    for (int i = 0; i < len; i++) {
-        const uint8_t *g = glyph_5x7(text[i]);
-        if (g) {
-            for (int r = 0; r < 7; r++) {
-                uint8_t bits = g[r];
-                for (int c = 0; c < 5; c++) {
-                    if (bits & (1 << (4 - c))) {
-                        float x0 = cx + c * px, y0 = cy + r * px;
-                        rect_px(fv, fn, MAX_Q, x0, y0, x0 + px, y0 + px, col);
-                    }
-                }
-            }
-        }
-        cx += 6 * px;
-    }
+    // 1. Translucent pill background (2 flat quads)
+    Vtx bg[12];
+    int bgn = 0;
+    rect_px(bg, bgn, 2, bx - 1, by - 1, bx + bw + 1, by + bh + 1, 0x902C313A);
+    rect_px(bg, bgn, 2, bx, by, bx + bw, by + bh, 0xC8101318);
     d->SetTexture(0, nullptr);
     d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
     d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
-    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * fn, fv, sizeof(Vtx));
+    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * bgn, bg, sizeof(Vtx));
+
+    // 2. Crisp point-sampled 1-quad-per-glyph text from 128x16 atlas (max 32 quads)
+    Vtx gv[6 * 32];
+    int gn = 0;
+    uint32_t col = g_fps_val >= 45.0f ? 0xFF8CD98A : g_fps_val >= 25.0f ? 0xFFE5C07B : 0xFFE06C75;
+    float cx = bx + pad_x, cy = by + pad_y;
+    for (int i = 0; i < len && gn < 32; i++) {
+        int idx = glyph_atlas_idx(text[i]);
+        if (idx >= 0) {
+            float x0 = cx - 0.5f, y0 = cy - 0.5f;
+            float x1 = x0 + 5.0f * px, y1 = y0 + 7.0f * px;
+            float u0 = (idx * 8 + 1) / 128.0f, u1 = (idx * 8 + 6) / 128.0f;
+            float v0 = 1.0f / 16.0f, v1 = 8.0f / 16.0f;
+            Vtx *dst = gv + 6 * gn++;
+            Vtx q[4] = {{x0, y0, 0, 1, col, u0, v0}, {x1, y0, 0, 1, col, u1, v0},
+                        {x0, y1, 0, 1, col, u0, v1}, {x1, y1, 0, 1, col, u1, v1}};
+            dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2];
+            dst[3] = q[2]; dst[4] = q[1]; dst[5] = q[3];
+        }
+        cx += 6 * px;
+    }
+    if (gn > 0) {
+        d->SetTexture(0, g_font_tex);
+        d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * gn, gv, sizeof(Vtx));
+    }
 }
 } // namespace
 
 void touch_draw(IDirect3DDevice9 *d) {
     bool want_fps = (g_fps_mode == 1 || g_fps_mode == 2);
     if (want_fps) update_fps_stats();
-    if (!available() && !want_fps) return;
-    bool on = available() && enabled();
-    IDirect3DSurface9 *bb = nullptr, *old = nullptr;
+    bool avail = available();
+    bool on = avail && enabled();
+    bool want_kbd = avail && (!g_auto_hide_touch || !input_physical_active());
+    bool want_cross = avail && hud_screen_crosshair();
+    // True early-out: zero D3D9 state churn or render-pass split when nothing is visible.
+    if (!on && !want_kbd && !want_cross && !want_fps) return;
+
+    IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr;
     if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
     D3DSURFACE_DESC desc;
     bb->GetDesc(&desc);
     float w = (float)desc.Width, h = (float)desc.Height;
     g_aspect = w / h;
-    if (!g_tex) make_texture(d);
-    if (!g_state) d->CreateStateBlock(D3DSBT_ALL, &g_state);
-    if (!g_tex || !g_state) { bb->Release(); return; }
-    g_state->Capture();
-    d->GetRenderTarget(0, &old);
-    d->SetRenderTarget(0, bb);
+    if ((on || want_kbd || want_cross) && !g_tex) make_texture(d);
+    if ((on || want_kbd || want_cross) && !g_tex && !want_fps) { bb->Release(); return; }
+
+    // Minimal targeted save/restore instead of D3DSBT_ALL (avoids 1000+ state/matrix/constant copies).
+    IDirect3DVertexShader9 *old_vs = nullptr;
+    IDirect3DPixelShader9 *old_ps = nullptr;
+    IDirect3DVertexDeclaration9 *old_decl = nullptr;
+    IDirect3DBaseTexture9 *old_tex0 = nullptr;
+    DWORD old_fvf = 0;
+    D3DVIEWPORT9 old_vp{};
+    static const D3DRENDERSTATETYPE k_rs[] = {
+        D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE, D3DRS_CULLMODE,
+        D3DRS_LIGHTING, D3DRS_FOGENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SCISSORTESTENABLE,
+        D3DRS_COLORWRITEENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_ALPHABLENDENABLE,
+        D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP
+    };
+    DWORD old_rs[sizeof(k_rs) / sizeof(k_rs[0])];
+    DWORD old_tss0_cop = 0, old_tss0_ca1 = 0, old_tss0_ca2 = 0, old_tss0_aop = 0,
+          old_tss0_aa1 = 0, old_tss0_aa2 = 0, old_tss0_tci = 0, old_tss0_ttf = 0,
+          old_tss1_cop = 0, old_tss1_aop = 0;
+    DWORD old_s0_min = 0, old_s0_mag = 0, old_s0_au = 0, old_s0_av = 0;
+
+    d->GetRenderTarget(0, &old_rt);
+    d->GetViewport(&old_vp);
+    d->GetVertexShader(&old_vs);
+    d->GetPixelShader(&old_ps);
+    d->GetVertexDeclaration(&old_decl);
+    d->GetFVF(&old_fvf);
+    d->GetTexture(0, &old_tex0);
+    for (size_t i = 0; i < sizeof(k_rs) / sizeof(k_rs[0]); i++) d->GetRenderState(k_rs[i], &old_rs[i]);
+    d->GetTextureStageState(0, D3DTSS_COLOROP, &old_tss0_cop);
+    d->GetTextureStageState(0, D3DTSS_COLORARG1, &old_tss0_ca1);
+    d->GetTextureStageState(0, D3DTSS_COLORARG2, &old_tss0_ca2);
+    d->GetTextureStageState(0, D3DTSS_ALPHAOP, &old_tss0_aop);
+    d->GetTextureStageState(0, D3DTSS_ALPHAARG1, &old_tss0_aa1);
+    d->GetTextureStageState(0, D3DTSS_ALPHAARG2, &old_tss0_aa2);
+    d->GetTextureStageState(0, D3DTSS_TEXCOORDINDEX, &old_tss0_tci);
+    d->GetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, &old_tss0_ttf);
+    d->GetTextureStageState(1, D3DTSS_COLOROP, &old_tss1_cop);
+    d->GetTextureStageState(1, D3DTSS_ALPHAOP, &old_tss1_aop);
+    d->GetSamplerState(0, D3DSAMP_MINFILTER, &old_s0_min);
+    d->GetSamplerState(0, D3DSAMP_MAGFILTER, &old_s0_mag);
+    d->GetSamplerState(0, D3DSAMP_ADDRESSU, &old_s0_au);
+    d->GetSamplerState(0, D3DSAMP_ADDRESSV, &old_s0_av);
+
+    bool rt_changed = (old_rt != bb);
+    if (rt_changed) d->SetRenderTarget(0, bb);
     D3DVIEWPORT9 vp = {0, 0, desc.Width, desc.Height, 0, 1};
     d->SetViewport(&vp);
     d->BeginScene();
     d->SetVertexShader(nullptr);
     d->SetPixelShader(nullptr);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    d->SetTexture(0, g_tex);
-    for (int s = 1; s < 8; s++) d->SetTexture(s, nullptr);
     d->SetRenderState(D3DRS_ZENABLE, FALSE);
     d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
     d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
@@ -405,9 +491,9 @@ void touch_draw(IDirect3DDevice9 *d) {
 
     Vtx v[6 * (NB + 2 + 11)];
     int n = 0;
-    if (available()) {
-        // keyboard button: a disc with two rows of keys and a space bar (hidden when physical pad active + auto-hide)
-        if (!g_auto_hide_touch || !input_physical_active()) {
+    if (g_tex && (on || want_kbd || want_cross)) {
+        d->SetTexture(0, g_tex);
+        if (want_kbd) {
             float kx, ky, r = k_kbd.r;
             button_pos(k_kbd, &kx, &ky);
             uint32_t a = platform_text_input(-1) ? 0xF0 : 0x90;
@@ -418,8 +504,7 @@ void touch_draw(IDirect3DDevice9 *d) {
                          w, h, 0xFF303030);
             quad(v + 6 * n++, kx, ky + r * 0.4f, r * 0.5f, r * 0.1f, w, h, 0xFF303030);
         }
-        // the HUD (crosshair included) is on the second screen: a dot instead
-        if (hud_screen_crosshair()) quad(v + 6 * n++, 0.5f, 0.5f, 0.007f, w, h, 0xD0FFFFFF);
+        if (want_cross) quad(v + 6 * n++, 0.5f, 0.5f, 0.007f, w, h, 0xD0FFFFFF);
         float sx, sy;
         stick_pos(&sx, &sy);
         if (on) {
@@ -438,10 +523,36 @@ void touch_draw(IDirect3DDevice9 *d) {
     }
     if (want_fps) draw_fps_overlay(d, w, h);
     d->EndScene();
-    d->SetRenderTarget(0, old);
-    if (old) old->Release();
+
+    // Restore minimal saved states
+    if (rt_changed) d->SetRenderTarget(0, old_rt);
+    d->SetViewport(&old_vp);
+    d->SetTexture(0, old_tex0);
+    d->SetVertexShader(old_vs);
+    d->SetPixelShader(old_ps);
+    if (old_decl) d->SetVertexDeclaration(old_decl);
+    else d->SetFVF(old_fvf);
+    for (size_t i = 0; i < sizeof(k_rs) / sizeof(k_rs[0]); i++) d->SetRenderState(k_rs[i], old_rs[i]);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, old_tss0_cop);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, old_tss0_ca1);
+    d->SetTextureStageState(0, D3DTSS_COLORARG2, old_tss0_ca2);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, old_tss0_aop);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, old_tss0_aa1);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG2, old_tss0_aa2);
+    d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, old_tss0_tci);
+    d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, old_tss0_ttf);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, old_tss1_cop);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, old_tss1_aop);
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, old_s0_min);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, old_s0_mag);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSU, old_s0_au);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSV, old_s0_av);
+    if (old_vs) old_vs->Release();
+    if (old_ps) old_ps->Release();
+    if (old_decl) old_decl->Release();
+    if (old_tex0) old_tex0->Release();
+    if (old_rt) old_rt->Release();
     bb->Release();
-    g_state->Apply();
 }
 
 extern "C" int touch_available(void) { return available(); }

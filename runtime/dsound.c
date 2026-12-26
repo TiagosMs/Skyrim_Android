@@ -29,7 +29,20 @@ static HComClass k_ds8, k_dsb;
 static SDL_mutex *g_mix_lock;
 static DSBuf *g_bufs[MAX_BUFFERS];
 static SDL_AudioDeviceID g_dev;
+static int g_dev_paused = 1;
 static float g_master = 1.0f;
+
+static void dsound_sync_pause(void) {
+    if (!g_dev) return;
+    int any = 0;
+    for (int k = 0; k < MAX_BUFFERS; k++)
+        if (g_bufs[k] && !g_bufs[k]->primary && g_bufs[k]->playing) { any = 1; break; }
+    int want_pause = !any;
+    if (want_pause != g_dev_paused) {
+        g_dev_paused = want_pause;
+        SDL_PauseAudioDevice(g_dev, want_pause);
+    }
+}
 
 static float db_to_amp(int32_t v) {
     if (v <= -10000) return 0.0f;
@@ -52,9 +65,11 @@ static void mix_cb(void *ud, Uint8 *stream, int len) {
     int frames = len / (int)(2 * sizeof(float));
     memset(stream, 0, (size_t)len);
     SDL_LockMutex(g_mix_lock);
+    int any_playing = 0;
     for (int k = 0; k < MAX_BUFFERS; k++) {
         DSBuf *b = g_bufs[k];
         if (!b || b->primary || !b->playing || !b->d->size) continue;
+        any_playing = 1;
         uint32_t bpf = (uint32_t)(b->channels * b->bits / 8);
         double nframes = (double)(b->d->size / bpf);
         double step = (double)(b->freq ? b->freq : (uint32_t)b->rate) / MIX_RATE;
@@ -89,11 +104,11 @@ static void audio_open(void) {
     want.channels = 2;
     want.samples = 1024;
     want.callback = mix_cb;
-    rt_host_affinity_begin();  /* SDL's audio thread runs no guest code */
+    { extern void rt_pin_background_thread(void); rt_pin_background_thread(); }  /* SDL's audio thread runs on little cores */
     g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     rt_host_affinity_end();
     if (!g_dev) LOG("audio: SDL_OpenAudioDevice failed: %s (continuing silently)", SDL_GetError());
-    else SDL_PauseAudioDevice(g_dev, 0);
+    else { g_dev_paused = 1; SDL_PauseAudioDevice(g_dev, 1); }
 }
 
 static uint32_t buf_register(DSBuf *b) {
@@ -110,6 +125,7 @@ static void buf_destroy(DSBuf *b) {
     for (int k = 0; k < MAX_BUFFERS; k++)
         if (g_bufs[k] == b) g_bufs[k] = NULL;
     SDL_UnlockMutex(g_mix_lock);
+    dsound_sync_pause();
     if (--b->d->refs == 0) {
         if (b->d->data) gfree(b->d->data);
         free(b->d);
@@ -209,6 +225,7 @@ SHIM(dsb_Play) {
     b->playing = 1;
     b->looping = (ARG(3) & 1) != 0;
     SDL_UnlockMutex(g_mix_lock);
+    dsound_sync_pause();
     RET(0, 4);
 }
 SHIM(dsb_SetCurrentPosition) {
@@ -232,6 +249,7 @@ SHIM(dsb_Stop) {
     SDL_LockMutex(g_mix_lock);
     B->playing = 0;
     SDL_UnlockMutex(g_mix_lock);
+    dsound_sync_pause();
     RET(0, 1);
 }
 SHIM(dsb_Unlock) { RET(0, 5); }
