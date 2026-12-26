@@ -1,4 +1,7 @@
 #include <thread>
+#ifdef __ANDROID__
+#include <time.h>
+#endif
 
 #include "thread.h"
 #include "util_env.h"
@@ -122,7 +125,17 @@ namespace dxvk {
 
         NtDelayExecution(FALSE, &ticks);
       } else {
+#ifdef __ANDROID__
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t addNs = std::chrono::duration_cast<std::chrono::nanoseconds>(sleepDuration).count();
+        int64_t totalNs = (int64_t)ts.tv_nsec + addNs;
+        ts.tv_sec += totalNs / 1000000000LL;
+        ts.tv_nsec = totalNs % 1000000000LL;
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+#else
         std::this_thread::sleep_for(sleepDuration);
+#endif
       }
 
       t1 = dxvk::high_resolution_clock::now();
@@ -132,6 +145,9 @@ namespace dxvk {
 
     // Busy-wait until we have slept long enough
     while (remaining > NtTimerDuration::zero()) {
+#if defined(__aarch64__)
+      __asm__ volatile("yield");
+#endif
       t1 = dxvk::high_resolution_clock::now();
       remaining -= std::chrono::duration_cast<NtTimerDuration>(t1 - t0);
       t0 = t1;
@@ -169,10 +185,10 @@ namespace dxvk {
 #endif
     {
 #ifdef __ANDROID__
-      // Android Linux timers wake within ~200-400 us; keep busy-wait under 0.5 ms
-      // so Snapdragon big cores do not burn 4-6.8 ms/frame spinning at 100% CPU.
-      m_sleepGranularity = NtTimerDuration(1250);
-      m_sleepThreshold = NtTimerDuration(5000);
+      // Precision console frame pacer using TIMER_ABSTIME: sleep until 350 us before deadline,
+      // then short ARM64 yield spin for +/-0.15 ms straight 30.0 FPS frametimes.
+      m_sleepGranularity = NtTimerDuration(1000);
+      m_sleepThreshold = NtTimerDuration(3500);
 #else
       // Assume 1ms sleep granularity by default
       m_sleepGranularity = NtTimerDuration(10000);

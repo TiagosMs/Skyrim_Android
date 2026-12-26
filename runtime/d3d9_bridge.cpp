@@ -2,6 +2,11 @@
 // that need hand-written marshalling (structures with pointers, locks,
 // presentation). Everything else is generated into d3d9_bridge_gen.cpp.
 #include <SDL2/SDL.h>
+#ifdef __ANDROID__
+#include <SDL2/SDL_syswm.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
+#endif
 #include <ctype.h>
 #include <functional>
 #include <vector>
@@ -95,8 +100,11 @@ uint32_t com_wrap(void *host, int iface) {
     return g;
 }
 
+D3D9StateCache g_d3d9_sc;
+
 static void com_forget(uint32_t g) {
     std::lock_guard<std::recursive_mutex> l(g_lock);
+    g_d3d9_sc.invalidate();
     uint32_t id = M32(g + 4);
     void *h = com_host(g);
     shadow_forget(h);
@@ -363,6 +371,54 @@ void B_IDirect3D9_GetAdapterDisplayMode(CPU *c) {
     RET(0, 3);
 }
 
+#ifdef __ANDROID__
+static void configure_android_hwc(uint32_t bw, uint32_t bh) {
+    SDL_Window *win = (SDL_Window *)platform_window();
+    if (!win) return;
+    SDL_SysWMinfo wmInfo;
+    SDL_VERSION(&wmInfo.version);
+    if (!SDL_GetWindowWMInfo(win, &wmInfo) || !wmInfo.info.android.window) return;
+    ANativeWindow *nw = wmInfo.info.android.window;
+
+    // SurfaceFlinger exact cadence hint (API 30+: locks 120 Hz display to exact 4:1 for 30 FPS)
+    const char *fr = getenv("DXVK_FRAME_RATE");
+    int fps = fr ? atoi(fr) : 0;
+    if (fps > 0 && fps <= 144) {
+        using PFN_SetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+        static PFN_SetFrameRate pSetFrameRate =
+            reinterpret_cast<PFN_SetFrameRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+        if (pSetFrameRate) {
+            pSetFrameRate(nw, (float)fps, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */);
+            LOG("hwc: ANativeWindow_setFrameRate(%.1f Hz, FIXED_SOURCE)", (float)fps);
+        }
+    }
+
+    // Hardware Composer (Qualcomm MDP/SDE) 0-ms upscaling: when game resolution matches display
+    // aspect ratio within 2% and is smaller than physical panel, allocate swapchain at game
+    // resolution so the GPU skips the fullscreen 1080p blit pass completely.
+    const char *hwcEnv = getenv("SKY_HWC_UPSCALE");
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (hwcEnv && atoi(hwcEnv) != 0 && bw >= 320 && bh >= 240 && ww > 0 && wh > 0 &&
+        (int)bw < ww && (int)bh < wh) {
+        int64_t diff = (int64_t)ww * (int64_t)bh - (int64_t)wh * (int64_t)bw;
+        if (diff < 0) diff = -diff;
+        if (diff * 50 <= (int64_t)ww * (int64_t)bh) {
+            ANativeWindow_setBuffersGeometry(nw, (int32_t)bw, (int32_t)bh, 0);
+            char sbw[16], sbh[16];
+            snprintf(sbw, sizeof sbw, "%u", bw);
+            snprintf(sbh, sizeof sbh, "%u", bh);
+            setenv("SKY_HWC_W", sbw, 1);
+            setenv("SKY_HWC_H", sbh, 1);
+            LOG("hwc: 0-ms hardware upscale enabled (%ux%u -> %dx%d via MDP)", bw, bh, ww, wh);
+            return;
+        }
+    }
+    unsetenv("SKY_HWC_W");
+    unsetenv("SKY_HWC_H");
+}
+#endif
+
 void B_IDirect3D9_CreateDevice(CPU *c) {
     auto *d3d = (IDirect3D9 *)com_host(ARG(0));
     D3DPRESENT_PARAMETERS pp;
@@ -370,13 +426,16 @@ void B_IDirect3D9_CreateDevice(CPU *c) {
     LOG("CreateDevice %ux%u fmt=%d ds=%d/%d windowed(guest)=%u flags=%x interval=%x",
         pp.BackBufferWidth, pp.BackBufferHeight, pp.BackBufferFormat, pp.EnableAutoDepthStencil,
         pp.AutoDepthStencilFormat, M32(ARG(5) + 32), ARG(4), pp.PresentationInterval);
+#ifdef __ANDROID__
+    configure_android_hwc(pp.BackBufferWidth, pp.BackBufferHeight);
+#endif
     IDirect3DDevice9 *dev = nullptr;
     DWORD flags = ARG(4) | D3DCREATE_MULTITHREADED;
     rt_host_affinity_begin();
     HRESULT hr = d3d->CreateDevice(ARG(1), (D3DDEVTYPE)ARG(2), (HWND)platform_window(), flags, &pp, &dev);
     rt_host_affinity_end();
     pp_to_guest(&pp, ARG(5));
-    if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; }
+    if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; g_d3d9_sc.bind_owner(dev); }
     if (SUCCEEDED(hr)) { extern void hud_screen_device(IDirect3DDevice9 *); hud_screen_device(dev); }
     if (ARG(6)) M32(ARG(6)) = SUCCEEDED(hr) ? d3d9_wrap(dev, IFACE_IDirect3DDevice9) : 0;
     LOG("CreateDevice -> %08x", (uint32_t)hr);
@@ -412,11 +471,14 @@ void B_IDirect3DDevice9_Reset(CPU *c) {
     D3DPRESENT_PARAMETERS pp;
     pp_from_guest(ARG(1), &pp);
     { extern void hud_screen_reset(void); hud_screen_reset(); }
+#ifdef __ANDROID__
+    configure_android_hwc(pp.BackBufferWidth, pp.BackBufferHeight);
+#endif
     rt_host_affinity_begin();
     HRESULT hr = d->Reset(&pp);
     rt_host_affinity_end();
     pp_to_guest(&pp, ARG(1));
-    if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; }
+    if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; g_d3d9_sc.bind_owner(d); }
     LOG("Reset %ux%u -> %08x", pp.BackBufferWidth, pp.BackBufferHeight, (uint32_t)hr);
     RET(hr, 2);
 }
@@ -476,10 +538,21 @@ void B_IDirect3DDevice9_Present(CPU *c) {
     if (g_d3d_trace) fprintf(stderr, "D3D %d Present\n", g_frame);
     extern void touch_draw(IDirect3DDevice9 *d);
     touch_draw(d);
+    g_d3d9_sc.invalidate();
     { extern void hud_screen_present(IDirect3DDevice9 *); hud_screen_present(d); }
     RECT vr = view_rect();
     const RECT *dst = ARG(2) ? (const RECT *)GPTR(ARG(2)) : (vr.left || vr.top) ? &vr : nullptr;
     HRESULT hr = d->Present((const RECT *)GPTR(ARG(1)), dst, nullptr, (const RGNDATA *)GPTR(ARG(4)));
+#ifdef __ANDROID__
+    {
+        static int s_target_fps = -1;
+        if (s_target_fps < 0) {
+            const char *fr = getenv("DXVK_FRAME_RATE");
+            s_target_fps = fr ? atoi(fr) : 0;
+        }
+        rt_adpf_report_frame(s_target_fps);
+    }
+#endif
     platform_present_hook();
     bisect_present();
     RET(hr, 5);
@@ -695,11 +768,7 @@ void lock_rect_common(CPU *c, void *obj, uint32_t sub, const D3DSURFACE_DESC &de
                       std::function<void(const uint8_t *)> upload = nullptr) {
     if (FAILED(hr)) { M32(out) = 0; M32(out + 4) = 0; return; }
     if (desc.Pool != D3DPOOL_SYSTEMMEM || r) upload = nullptr;
-    // Full-mip write upload on D3DPOOL_MANAGED overwrites every pixel; skip pointless readback memcpy.
-    DWORD sflags = flags;
-    if (desc.Pool == D3DPOOL_MANAGED && !r && !(flags & D3DLOCK_READONLY))
-        sflags |= D3DLOCK_DISCARD;
-    uint32_t g = shadow_begin(obj, sub, lr.pBits, rect_bytes(desc, r, lr.Pitch), sflags, upload);
+    uint32_t g = shadow_begin(obj, sub, lr.pBits, rect_bytes(desc, r, lr.Pitch), flags, upload);
     M32(out) = (uint32_t)lr.Pitch;
     M32(out + 4) = g;
 }
@@ -853,14 +922,7 @@ static void buffer_lock(CPU *c) {
     void *p = nullptr;
     HRESULT hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr) || !p) { M32(ARG(3)) = 0; RET(hr, 5); }
-    // Static full-buffer write-only uploads (world/NIF geometry) don't need a permanent
-    // g_bufmirror copy in the 1 GiB guest heap: use a transient shadow freed on Unlock.
-    if (!(desc.Usage & D3DUSAGE_DYNAMIC) && (desc.Usage & D3DUSAGE_WRITEONLY) &&
-        !(flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY)) && off == 0 && size == desc.Size) {
-        M32(ARG(3)) = shadow_begin(b, 0, p, size, flags | D3DLOCK_DISCARD);
-    } else {
-        M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
-    }
+    M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
     RET(hr, 5);
 }
 

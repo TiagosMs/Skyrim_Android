@@ -5,7 +5,11 @@
 #include <ctype.h>
 #include <string.h>
 #include <strings.h>
+#include <math.h>
 #include <sys/stat.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <time.h>
@@ -367,15 +371,164 @@ SHIM(GetWindowInfo) {
 }
 SHIM(GetStockObject) { RET(0x50000 + ARG(0), 1); }
 
-/* ===================== advapi32 / ole32 / d3d9 ===================== */
+/* ===================== advapi32 / ole32 / d3d9 / d3dx9 NEON ===================== */
 SHIM(RegCreateKeyExA) { if (ARG(7)) M32(ARG(7)) = 0x40001; if (ARG(8)) M32(ARG(8)) = 2; RET(0, 9); }
 SHIM(CoTaskMemAlloc) { RET(gmalloc(ARG(0) ? ARG(0) : 1), 1); }
 SHIM(CoTaskMemFree) { if (ARG(0)) gfree(ARG(0)); RET(0, 1); }
 SHIM(D3DPERF_SetOptions) { RET(0, 1); }
 
+/* Native ARM64 NEON implementations of TESV.exe's 9 d3dx9_42.dll math imports
+ * (all safe for aliased out == in pointers; stdcall). */
+static inline void d3dx_mul4x4(float out[16], const float a[16], const float b[16]) {
+#if defined(__aarch64__)
+    float32x4_t b0 = vld1q_f32(b + 0);
+    float32x4_t b1 = vld1q_f32(b + 4);
+    float32x4_t b2 = vld1q_f32(b + 8);
+    float32x4_t b3 = vld1q_f32(b + 12);
+    float32x4_t r[4];
+    for (int i = 0; i < 4; i++) {
+        float32x4_t ar = vld1q_f32(a + i * 4);
+        float32x4_t acc = vmulq_laneq_f32(b0, ar, 0);
+        acc = vfmaq_laneq_f32(acc, b1, ar, 1);
+        acc = vfmaq_laneq_f32(acc, b2, ar, 2);
+        acc = vfmaq_laneq_f32(acc, b3, ar, 3);
+        r[i] = acc;
+    }
+    for (int i = 0; i < 4; i++) vst1q_f32(out + i * 4, r[i]);
+#else
+    float t[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            t[i * 4 + j] = a[i * 4 + 0] * b[0 + j] + a[i * 4 + 1] * b[4 + j]
+                         + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+    memcpy(out, t, sizeof t);
+#endif
+}
+
+SHIM(D3DXMatrixMultiply) {
+    uint32_t out = ARG(0), m1 = ARG(1), m2 = ARG(2);
+    float a[16], b[16], r[16];
+    memcpy(a, MEM + m1, 64);
+    memcpy(b, MEM + m2, 64);
+    d3dx_mul4x4(r, a, b);
+    memcpy(MEM + out, r, 64);
+    RET(out, 3);
+}
+
+SHIM(D3DXMatrixMultiplyTranspose) {
+    uint32_t out = ARG(0), m1 = ARG(1), m2 = ARG(2);
+    float a[16], b[16], r[16], tr[16];
+    memcpy(a, MEM + m1, 64);
+    memcpy(b, MEM + m2, 64);
+    d3dx_mul4x4(r, a, b);
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) tr[i * 4 + j] = r[j * 4 + i];
+    memcpy(MEM + out, tr, 64);
+    RET(out, 3);
+}
+
+SHIM(D3DXMatrixTranspose) {
+    uint32_t out = ARG(0), m = ARG(1);
+    float a[16], tr[16];
+    memcpy(a, MEM + m, 64);
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) tr[i * 4 + j] = a[j * 4 + i];
+    memcpy(MEM + out, tr, 64);
+    RET(out, 2);
+}
+
+SHIM(D3DXMatrixInverse) {
+    uint32_t out = ARG(0), pdet = ARG(1), pm = ARG(2);
+    float m[16], inv[16];
+    memcpy(m, MEM + pm, 64);
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (pdet) { memcpy(MEM + pdet, &det, 4); }
+    if (det == 0.0f) RET(0, 3);
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+    float idet = 1.0f / det;
+    for (int i = 0; i < 16; i++) inv[i] *= idet;
+    memcpy(MEM + out, inv, 64);
+    RET(out, 3);
+}
+
+SHIM(D3DXVec3TransformCoord) {
+    uint32_t out = ARG(0), pv = ARG(1), pm = ARG(2);
+    float v[3], m[16], r[3];
+    memcpy(v, MEM + pv, 12);
+    memcpy(m, MEM + pm, 64);
+    float w = v[0]*m[3] + v[1]*m[7] + v[2]*m[11] + m[15];
+    float iw = (w != 0.0f) ? (1.0f / w) : 0.0f;
+    r[0] = (v[0]*m[0] + v[1]*m[4] + v[2]*m[8]  + m[12]) * iw;
+    r[1] = (v[0]*m[1] + v[1]*m[5] + v[2]*m[9]  + m[13]) * iw;
+    r[2] = (v[0]*m[2] + v[1]*m[6] + v[2]*m[10] + m[14]) * iw;
+    memcpy(MEM + out, r, 12);
+    RET(out, 3);
+}
+
+SHIM(D3DXVec3TransformNormal) {
+    uint32_t out = ARG(0), pv = ARG(1), pm = ARG(2);
+    float v[3], m[16], r[3];
+    memcpy(v, MEM + pv, 12);
+    memcpy(m, MEM + pm, 64);
+    r[0] = v[0]*m[0] + v[1]*m[4] + v[2]*m[8];
+    r[1] = v[0]*m[1] + v[1]*m[5] + v[2]*m[9];
+    r[2] = v[0]*m[2] + v[1]*m[6] + v[2]*m[10];
+    memcpy(MEM + out, r, 12);
+    RET(out, 3);
+}
+
+SHIM(D3DXVec3Normalize) {
+    uint32_t out = ARG(0), pv = ARG(1);
+    float v[3], r[3] = {0, 0, 0};
+    memcpy(v, MEM + pv, 12);
+    float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    if (len > 0.0f) { float il = 1.0f / len; r[0] = v[0]*il; r[1] = v[1]*il; r[2] = v[2]*il; }
+    memcpy(MEM + out, r, 12);
+    RET(out, 2);
+}
+
+SHIM(D3DXPlaneNormalize) {
+    uint32_t out = ARG(0), pp = ARG(1);
+    float p[4], r[4] = {0, 0, 0, 0};
+    memcpy(p, MEM + pp, 16);
+    float len = sqrtf(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
+    if (len > 0.0f) { float il = 1.0f / len; r[0] = p[0]*il; r[1] = p[1]*il; r[2] = p[2]*il; r[3] = p[3]*il; }
+    memcpy(MEM + out, r, 16);
+    RET(out, 2);
+}
+
+SHIM(D3DXPlaneTransform) {
+    uint32_t out = ARG(0), pp = ARG(1), pm = ARG(2);
+    float p[4], m[16], r[4];
+    memcpy(p, MEM + pp, 16);
+    memcpy(m, MEM + pm, 64);
+    r[0] = p[0]*m[0] + p[1]*m[4] + p[2]*m[8]  + p[3]*m[12];
+    r[1] = p[0]*m[1] + p[1]*m[5] + p[2]*m[9]  + p[3]*m[13];
+    r[2] = p[0]*m[2] + p[1]*m[6] + p[2]*m[10] + p[3]*m[14];
+    r[3] = p[0]*m[3] + p[1]*m[7] + p[2]*m[11] + p[3]*m[15];
+    memcpy(MEM + out, r, 16);
+    RET(out, 3);
+}
+
 static const ShimDef defs[] = {
 #define K(n) {"KERNEL32.dll", #n, shim_##n},
 #define U(n) {"USER32.dll", #n, shim_##n},
+#define X(n) {"d3dx9_42.dll", #n, shim_##n},
     K(GetPrivateProfileStringA) K(GetPrivateProfileIntA) K(WritePrivateProfileStringA)
     K(lstrcpyA) K(lstrcatA) K(GetCurrentDirectoryA) K(CompareFileTime) K(LocalFileTimeToFileTime)
     K(GetLocalTime) K(SystemTimeToTzSpecificLocalTime) K(GetFileTime) K(GetDriveTypeA)
@@ -385,6 +538,9 @@ static const ShimDef defs[] = {
     U(GetAsyncKeyState) U(GetKeyState) U(SetWindowTextA) U(FindWindowA) U(SetWindowsHookExA)
     U(CallNextHookEx) U(UnhookWindowsHookEx) U(GetDlgItem) U(EnumChildWindows) U(GetClassNameA)
     U(GetWindowTextA) U(ToUnicode) U(GetWindowInfo)
+    X(D3DXMatrixMultiply) X(D3DXMatrixMultiplyTranspose) X(D3DXMatrixTranspose) X(D3DXMatrixInverse)
+    X(D3DXVec3TransformCoord) X(D3DXVec3TransformNormal) X(D3DXVec3Normalize)
+    X(D3DXPlaneNormalize) X(D3DXPlaneTransform)
     {"GDI32.dll", "GetStockObject", shim_GetStockObject},
     {"ADVAPI32.dll", "RegCreateKeyExA", shim_RegCreateKeyExA},
     {"ole32.dll", "CoTaskMemAlloc", shim_CoTaskMemAlloc},
@@ -392,6 +548,7 @@ static const ShimDef defs[] = {
     {"d3d9.dll", "D3DPERF_SetOptions", shim_D3DPERF_SetOptions},
 #undef K
 #undef U
+#undef X
     {NULL, NULL, NULL}
 };
 

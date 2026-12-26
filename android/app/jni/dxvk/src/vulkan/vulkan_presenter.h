@@ -183,6 +183,10 @@ namespace dxvk::vk {
       return m_swapchain;
     }
 
+#ifdef __ANDROID__
+    bool surfaceChanged() const;
+#endif
+
   private:
 
     Rc<InstanceFn>    m_vki;
@@ -192,6 +196,9 @@ namespace dxvk::vk {
     PresenterInfo     m_info;
 
     HWND              m_window      = nullptr;
+#ifdef __ANDROID__
+    void*             m_nativeWindow = nullptr;
+#endif
     VkSurfaceKHR      m_surface     = VK_NULL_HANDLE;
     VkSwapchainKHR    m_swapchain   = VK_NULL_HANDLE;
 

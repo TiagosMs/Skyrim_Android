@@ -8,6 +8,7 @@
 
 #include "../../util/util_string.h"
 #include "../../util/log/log.h"
+#include <cstdlib>
 
 namespace dxvk::wsi {
 
@@ -21,6 +22,18 @@ namespace dxvk::wsi {
       if (pHeight) *pHeight = ns.height;
       return;
     }
+#ifdef __ANDROID__
+    if (const char* hw = std::getenv("SKY_HWC_W")) {
+      if (const char* hh = std::getenv("SKY_HWC_H")) {
+        int iw = std::atoi(hw), ih = std::atoi(hh);
+        if (iw > 0 && ih > 0) {
+          if (pWidth) *pWidth = uint32_t(iw);
+          if (pHeight) *pHeight = uint32_t(ih);
+          return;
+        }
+      }
+    }
+#endif
     SDL_Window* window = fromHwnd(hWindow);
 
     int32_t w, h;

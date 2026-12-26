@@ -918,20 +918,12 @@ class Lifter:
                 ("MF%d(%s)" % (sz * 8, self.addr(i, ops[1])))
             e("%s.%s[0] = %s(%s);" % (self.xmm(i, ops[0]), fld, "sqrt" if fld == "d" else "sqrtf", src))
         elif mn in ("addpd", "subpd", "mulpd", "divpd", "addps", "subps", "mulps", "divps"):
-            opc = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[mn[:3]]
-            fld, n = ("d", 2) if mn.endswith("pd") else ("f", 4)
-            x = self.xmm(i, ops[0])
-            e("{ Xmm s_ = %s; for (int k_ = 0; k_ < %d; k_++) %s.%s[k_] %s= s_.%s[k_]; }" % (
-                src128(ops[1]), n, x, fld, opc, fld))
+            e("sse_%s(&%s, %s);" % (mn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn in ("andpd", "andps", "pand", "orpd", "orps", "por", "xorpd", "xorps", "pxor", "andnpd",
                     "andnps", "pandn"):
-            x = self.xmm(i, ops[0])
-            if mn.startswith("andn") or mn == "pandn":
-                e("{ Xmm s_ = %s; %s.q[0] = ~%s.q[0] & s_.q[0]; %s.q[1] = ~%s.q[1] & s_.q[1]; }" % (
-                    src128(ops[1]), x, x, x, x))
-            else:
-                opc = "&" if "and" in mn else "^" if "xor" in mn else "|"
-                e("{ Xmm s_ = %s; %s.q[0] %s= s_.q[0]; %s.q[1] %s= s_.q[1]; }" % (src128(ops[1]), x, opc, x, opc))
+            fn = "sse_andn" if (mn.startswith("andn") or mn == "pandn") else (
+                 "sse_and" if "and" in mn else "sse_xor" if "xor" in mn else "sse_or")
+            e("%s(&%s, %s);" % (fn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn in ("cvttsd2si", "cvtsd2si"):
             src = ("%s.d[0]" % self.xmm(i, ops[1])) if isx(ops[1]) else "MF64(%s)" % self.addr(i, ops[1])
             fn = "trunc" if mn == "cvttsd2si" else "nearbyint"
@@ -980,66 +972,35 @@ class Lifter:
             x = self.xmm(i, ops[0])
             e("{ Xmm s_ = %s; %s.d[0] = s_.i[0]; %s.d[1] = s_.i[1]; }" % (src128(ops[1]), x, x))
         elif mn in ("psubd", "paddq", "psubq", "pcmpeqd", "pcmpgtd"):
-            x = self.xmm(i, ops[0])
-            body = {"psubd": "for (int k_ = 0; k_ < 4; k_++) %s.u[k_] -= s_.u[k_];",
-                    "paddq": "for (int k_ = 0; k_ < 2; k_++) %s.q[k_] += s_.q[k_];",
-                    "psubq": "for (int k_ = 0; k_ < 2; k_++) %s.q[k_] -= s_.q[k_];",
-                    "pcmpeqd": "for (int k_ = 0; k_ < 4; k_++) %s.u[k_] = %s.u[k_] == s_.u[k_] ? ~0u : 0;",
-                    "pcmpgtd": "for (int k_ = 0; k_ < 4; k_++) %s.u[k_] = %s.i[k_] > s_.i[k_] ? ~0u : 0;"}[mn]
-            e("{ Xmm s_ = %s; %s }" % (src128(ops[1]), body.replace("%s", x)))
+            e("sse_%s(&%s, %s);" % (mn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn == "pmovmskb":
-            x = self.xmm(i, ops[1])
-            e(self.set(i, ops[0], "({ uint32_t m_ = 0; for (int k_ = 0; k_ < 16; k_++) m_ |= "
-                                  "(uint32_t)(%s.b[k_] >> 7) << k_; m_; })" % x))
+            e(self.set(i, ops[0], "sse_pmovmskb(%s)" % self.xmm(i, ops[1])))
         elif mn in ("movhps", "movhpd"):
             if isx(ops[0]):
                 e("%s.q[1] = M64(%s);" % (self.xmm(i, ops[0]), self.addr(i, ops[1])))
             else:
                 e("M64(%s) = %s.q[1];" % (self.addr(i, ops[0]), self.xmm(i, ops[1])))
         elif mn in ("unpcklps", "unpckhps"):
-            x = self.xmm(i, ops[0])
-            h = 2 if mn == "unpckhps" else 0
-            e("{ Xmm d_ = %s, s_ = %s; %s.u[0] = d_.u[%d]; %s.u[1] = s_.u[%d]; %s.u[2] = d_.u[%d]; "
-              "%s.u[3] = s_.u[%d]; }" % (x, src128(ops[1]), x, h, x, h, x, h + 1, x, h + 1))
+            e("sse_%s(&%s, %s);" % (mn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn == "movmskps":
-            e(self.set(i, ops[0], "(%s.u[0] >> 31) | (%s.u[1] >> 31) << 1 | (%s.u[2] >> 31) << 2 | (%s.u[3] >> 31) << 3"
-                       % ((self.xmm(i, ops[1]),) * 4)))
+            e(self.set(i, ops[0], "sse_movmskps(%s)" % self.xmm(i, ops[1])))
         elif mn in ("minps", "maxps", "minss", "maxss"):
             # x86 semantics: the second operand is returned when either is NaN or both are zero
             x = self.xmm(i, ops[0])
-            n = 1 if mn.endswith("ss") else 4
-            if n == 1 and not isx(ops[1]):
-                src = "({ Xmm t_ = {0}; t_.f[0] = MF32(%s); t_; })" % self.addr(i, ops[1])
+            if mn in ("minps", "maxps"):
+                e("sse_%s(&%s, %s);" % (mn, x, src128(ops[1])))
             else:
-                src = src128(ops[1])
-            cmpop = "<" if mn.startswith("min") else ">"
-            e("{ Xmm s_ = %s; for (int k_ = 0; k_ < %d; k_++) %s.f[k_] = %s.f[k_] %s s_.f[k_] ? %s.f[k_] : s_.f[k_]; }"
-              % (src, n, x, x, cmpop, x))
+                src = ("%s.f[0]" % self.xmm(i, ops[1])) if isx(ops[1]) else "MF32(%s)" % self.addr(i, ops[1])
+                cmpop = "<" if mn.startswith("min") else ">"
+                e("{ float b_ = %s; %s.f[0] = %s.f[0] %s b_ ? %s.f[0] : b_; }" % (src, x, x, cmpop, x))
         elif mn == "cvtsi2ss":
             e("%s.f[0] = (float)(int32_t)%s;" % (self.xmm(i, ops[0]), self.get(i, ops[1])))
         elif mn in ("cvttss2si", "cvtss2si"):
             src = ("%s.f[0]" % self.xmm(i, ops[1])) if isx(ops[1]) else "MF32(%s)" % self.addr(i, ops[1])
             fn = "truncf" if mn == "cvttss2si" else "nearbyintf"
             e(self.set(i, ops[0], "(uint32_t)cvt_f2i(%s(%s))" % (fn, src)))
-        elif mn in ("cvtps2dq", "cvttps2dq"):
-            x = self.xmm(i, ops[0])
-            fn = "nearbyintf" if mn == "cvtps2dq" else "truncf"
-            e("{ Xmm s_ = %s; for (int k_ = 0; k_ < 4; k_++) %s.i[k_] = cvt_f2i(%s(s_.f[k_])); }" % (src128(ops[1]), x, fn))
-        elif mn == "cvtdq2ps":
-            x = self.xmm(i, ops[0])
-            e("{ Xmm s_ = %s; for (int k_ = 0; k_ < 4; k_++) %s.f[k_] = (float)s_.i[k_]; }" % (src128(ops[1]), x))
-        elif mn in ("packuswb", "packsswb", "packssdw"):
-            x = self.xmm(i, ops[0])
-            if mn == "packssdw":
-                body = ("int32_t v_ = k_ < 4 ? d_.i[k_] : s_.i[k_ - 4]; "
-                        "%s.w[k_] = (uint16_t)(int16_t)(v_ > 32767 ? 32767 : v_ < -32768 ? -32768 : v_);" % x)
-                n = 8
-            else:
-                lo, hi = ("0", "255") if mn == "packuswb" else ("-128", "127")
-                body = ("int16_t v_ = (int16_t)(k_ < 8 ? d_.w[k_] : s_.w[k_ - 8]); "
-                        "%s.b[k_] = (uint8_t)(v_ > %s ? %s : v_ < %s ? %s : v_);" % (x, hi, hi, lo, lo))
-                n = 16
-            e("{ Xmm d_ = %s, s_ = %s; for (int k_ = 0; k_ < %d; k_++) { %s } }" % (x, src128(ops[1]), n, body))
+        elif mn in ("cvtps2dq", "cvttps2dq", "cvtdq2ps", "packuswb", "packsswb", "packssdw"):
+            e("sse_%s(&%s, %s);" % (mn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn == "shufpd":
             x = self.xmm(i, ops[0])
             imm = ops[2].imm & 3
@@ -1047,13 +1008,12 @@ class Lifter:
                 x, src128(ops[1]), x, imm & 1, x, imm >> 1))
         elif mn in ("rsqrtss", "rcpss", "rsqrtps", "rcpps", "sqrtps"):
             x = self.xmm(i, ops[0])
-            fn = {"rsqrt": "1.0f / sqrtf(%s)", "rcp": "1.0f / (%s)", "sqrt": "sqrtf(%s)"}[mn[:-2]]
             if mn.endswith("ss"):
+                fn = {"rsqrt": "1.0f / sqrtf(%s)", "rcp": "1.0f / (%s)"}[mn[:-2]]
                 src = ("%s.f[0]" % self.xmm(i, ops[1])) if isx(ops[1]) else "MF32(%s)" % self.addr(i, ops[1])
                 e("%s.f[0] = %s;" % (x, fn % src))
             else:
-                e("{ Xmm s_ = %s; for (int k_ = 0; k_ < 4; k_++) %s.f[k_] = %s; }" % (
-                    src128(ops[1]), x, fn % "s_.f[k_]"))
+                e("sse_%s(&%s, %s);" % (mn, x, src128(ops[1])))
         elif mn in ("comiss", "ucomiss"):
             src = ("%s.f[0]" % self.xmm(i, ops[1])) if isx(ops[1]) else "MF32(%s)" % self.addr(i, ops[1])
             e("{ float a_ = %s.f[0], b_ = %s; if (a_ != a_ || b_ != b_) { f.zf = f.pf = f.cf = 1; } "
@@ -1090,15 +1050,7 @@ class Lifter:
                 e("{ int n_ = %s; for (int k_ = 0; k_ < %d; k_++) %s.%s[k_] = n_ >= %d ? 0 : %s.%s[k_] %s n_; }" % (
                     cnt, n, x, lane, bits, x, lane, sh))
         elif mn in ("paddd", "paddw", "psubw", "pmaxsw", "pminsw", "pcmpeqw", "pmullw"):
-            x = self.xmm(i, ops[0])
-            body = {"paddd": "for (int k_ = 0; k_ < 4; k_++) X.u[k_] += s_.u[k_];",
-                    "paddw": "for (int k_ = 0; k_ < 8; k_++) X.w[k_] += s_.w[k_];",
-                    "psubw": "for (int k_ = 0; k_ < 8; k_++) X.w[k_] -= s_.w[k_];",
-                    "pmullw": "for (int k_ = 0; k_ < 8; k_++) X.w[k_] = (uint16_t)((int16_t)X.w[k_] * (int16_t)s_.w[k_]);",
-                    "pmaxsw": "for (int k_ = 0; k_ < 8; k_++) if ((int16_t)s_.w[k_] > (int16_t)X.w[k_]) X.w[k_] = s_.w[k_];",
-                    "pminsw": "for (int k_ = 0; k_ < 8; k_++) if ((int16_t)s_.w[k_] < (int16_t)X.w[k_]) X.w[k_] = s_.w[k_];",
-                    "pcmpeqw": "for (int k_ = 0; k_ < 8; k_++) X.w[k_] = X.w[k_] == s_.w[k_] ? 0xFFFF : 0;"}[mn]
-            e("{ Xmm s_ = %s; %s }" % (src128(ops[1]), body.replace("X.", x + ".")))
+            e("sse_%s(&%s, %s);" % (mn, self.xmm(i, ops[0]), src128(ops[1])))
         elif mn in ("punpcklwd", "punpckhwd", "punpckldq", "punpckhdq", "punpcklbw", "punpckhbw", "punpcklqdq",
                     "punpckhqdq"):
             x = self.xmm(i, ops[0])

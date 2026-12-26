@@ -10,6 +10,7 @@ namespace dxvk {
 
     bool usesDerivatives = false;
     bool usesKill        = false;
+    uint32_t highpTempMask = 0;
 
     std::vector<DxsoInstructionContext> coissues;
   };

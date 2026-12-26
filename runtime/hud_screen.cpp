@@ -376,6 +376,7 @@ void B_IDirect3DDevice9_SetRenderTarget(CPU *c) {
         if (s && (s == g_from_rt || s == g_from_bb || s == g_rt)) { bind_rt(d); RET(0, 3); }
         g_on_rt = false;  // the menu draws into a target of its own (filters)
     }
+    g_d3d9_sc.tex_valid = 0;
     RET((uint32_t)d->SetRenderTarget(ARG(1), s), 3);
 }
 void B_IDirect3DDevice9_SetDepthStencilSurface(CPU *c) {

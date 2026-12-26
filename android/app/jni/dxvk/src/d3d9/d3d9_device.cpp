@@ -3837,8 +3837,15 @@ namespace dxvk {
 
     // Geometry shaders are used for some meta ops
     enabled.core.features.geometryShader = supported.core.features.geometryShader;
+#ifdef __ANDROID__
+    // Disable hardware buffer bounds-checking on Adreno 650/Turnip to remove extra bounds
+    // ALU instructions from every vertex/UBO/SSBO fetch (nullDescriptor stays enabled).
+    enabled.core.features.robustBufferAccess = VK_FALSE;
+    enabled.extRobustness2.robustBufferAccess2 = VK_FALSE;
+#else
     enabled.core.features.robustBufferAccess = VK_TRUE;
     enabled.extRobustness2.robustBufferAccess2 = supported.extRobustness2.robustBufferAccess2;
+#endif
 
     enabled.extMemoryPriority.memoryPriority = supported.extMemoryPriority.memoryPriority;
 

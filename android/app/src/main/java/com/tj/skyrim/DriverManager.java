@@ -376,6 +376,10 @@ public final class DriverManager {
             Os.setenv("SKYRIM_TMP_LIB_DIR", tmpPath, true);
             Os.setenv("SKYRIM_ADRENO_TURBO", turbo ? "1" : "0", true);
             Os.setenv("DXVK_EXE_NAME", "TESV.exe", true);
+            // Adreno 650 TBDR optimizations (R11G11B10F HDR RT, FP16 PS RelaxedPrecision, HWC 0-ms upscale)
+            Os.setenv("SKY_HDR_R11G11B10F", "1", true);
+            Os.setenv("SKY_FP16_PS", "1", true);
+            Os.setenv("SKY_HWC_UPSCALE", "1", true);
 
             DriverInfo drv = findDriver(ctx, selectedId);
             String cacheTag = (drv != null) ? drv.id : "system";
@@ -393,10 +397,16 @@ public final class DriverManager {
                 Os.setenv("MESA_SHADER_CACHE_DIR", mesaCache.getAbsolutePath(), true);
                 Os.setenv("MESA_SHADER_CACHE_DISABLE", "false", true);
                 Os.setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", true);
+                Os.setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", true);
+                Os.setenv("TU_DEBUG", "noconform", true);
+                Os.setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", true);
             } else {
                 Os.unsetenv("SKYRIM_CUSTOM_DRIVER_DIR");
                 Os.unsetenv("SKYRIM_CUSTOM_DRIVER_NAME");
                 Os.unsetenv("MESA_SHADER_CACHE_DIR");
+                Os.unsetenv("TU_DEBUG");
+                Os.unsetenv("MESA_DISK_CACHE_SINGLE_FILE");
+                Os.unsetenv("MESA_VK_WSI_PRESENT_MODE");
             }
         } catch (Throwable ignored) {
         }

@@ -367,8 +367,13 @@ static void B_IDirect3DDevice9_GetClipPlane(CPU *c) {
 
 static void B_IDirect3DDevice9_SetRenderState(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t st = ARG(1), val = ARG(2);
+    bool cached = st < 256u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.rs_valid[st >> 5] & (1u << (st & 31))) && g_d3d9_sc.rs_val[st] == val)
+        RET(D3D_OK, 3);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetRenderState", 2);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetRenderState, ARG(1), ARG(2));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetRenderState, st, val);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.rs_valid[st >> 5] |= (1u << (st & 31)); g_d3d9_sc.rs_val[st] = val; }
     RET((uint32_t)r, 3);
 }
 
@@ -390,6 +395,7 @@ static void B_IDirect3DDevice9_CreateStateBlock(CPU *c) {
 
 static void B_IDirect3DDevice9_BeginStateBlock(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    g_d3d9_sc.recording.store(true, std::memory_order_release);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::BeginStateBlock", 0);
     auto r = bridge_call(self, &IDirect3DDevice9::BeginStateBlock);
     RET((uint32_t)r, 1);
@@ -400,6 +406,8 @@ static void B_IDirect3DDevice9_EndStateBlock(CPU *c) {
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::EndStateBlock", 1);
     IDirect3DStateBlock9 *out0 = nullptr;
     auto r = bridge_call(self, &IDirect3DDevice9::EndStateBlock, &out0);
+    g_d3d9_sc.recording.store(false, std::memory_order_release);
+    g_d3d9_sc.invalidate();
     if (ARG(1)) M32(ARG(1)) = d3d9_wrap(out0, IFACE_IDirect3DStateBlock9);
     RET((uint32_t)r, 2);
 }
@@ -429,8 +437,14 @@ static void B_IDirect3DDevice9_GetTexture(CPU *c) {
 
 static void B_IDirect3DDevice9_SetTexture(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t stage = ARG(1);
+    auto *tex = (IDirect3DBaseTexture9 *)com_host(ARG(2));
+    bool cached = stage < 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.tex_valid & (1u << stage)) && g_d3d9_sc.tex_val[stage] == tex)
+        RET(D3D_OK, 3);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetTexture", 2);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetTexture, ARG(1), (IDirect3DBaseTexture9 *)com_host(ARG(2)));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetTexture, stage, tex);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.tex_valid |= (1u << stage); g_d3d9_sc.tex_val[stage] = tex; }
     RET((uint32_t)r, 3);
 }
 
@@ -457,8 +471,13 @@ static void B_IDirect3DDevice9_GetSamplerState(CPU *c) {
 
 static void B_IDirect3DDevice9_SetSamplerState(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t samp = ARG(1), type = ARG(2), val = ARG(3);
+    bool cached = samp < 16u && type < 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.samp_valid[samp] & (1u << type)) && g_d3d9_sc.samp_val[samp][type] == val)
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetSamplerState", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetSamplerState, ARG(1), ARG(2), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetSamplerState, samp, type, val);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.samp_valid[samp] |= (1u << type); g_d3d9_sc.samp_val[samp][type] = val; }
     RET((uint32_t)r, 4);
 }
 
@@ -568,8 +587,13 @@ static void B_IDirect3DDevice9_CreateVertexDeclaration(CPU *c) {
 
 static void B_IDirect3DDevice9_SetVertexDeclaration(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    auto *vd = (IDirect3DVertexDeclaration9 *)com_host(ARG(1));
+    bool cached = g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.ptr_valid & 2u) && g_d3d9_sc.vdecl == vd)
+        RET(D3D_OK, 2);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetVertexDeclaration", 1);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexDeclaration, (IDirect3DVertexDeclaration9 *)com_host(ARG(1)));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexDeclaration, vd);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.ptr_valid |= 2u; g_d3d9_sc.vdecl = vd; }
     RET((uint32_t)r, 2);
 }
 
@@ -586,6 +610,7 @@ static void B_IDirect3DDevice9_SetFVF(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetFVF", 1);
     auto r = bridge_call(self, &IDirect3DDevice9::SetFVF, ARG(1));
+    if (SUCCEEDED(r)) g_d3d9_sc.ptr_valid &= ~2u;
     RET((uint32_t)r, 2);
 }
 
@@ -607,8 +632,13 @@ static void B_IDirect3DDevice9_CreateVertexShader(CPU *c) {
 
 static void B_IDirect3DDevice9_SetVertexShader(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    auto *vs = (IDirect3DVertexShader9 *)com_host(ARG(1));
+    bool cached = g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.ptr_valid & 4u) && g_d3d9_sc.vs == vs)
+        RET(D3D_OK, 2);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetVertexShader", 1);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShader, (IDirect3DVertexShader9 *)com_host(ARG(1)));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShader, vs);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.ptr_valid |= 4u; g_d3d9_sc.vs = vs; }
     RET((uint32_t)r, 2);
 }
 
@@ -665,8 +695,19 @@ static void B_IDirect3DDevice9_GetVertexShaderConstantB(CPU *c) {
 
 static void B_IDirect3DDevice9_SetStreamSource(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t st = ARG(1), off = ARG(3), stride = ARG(4);
+    auto *vb = (IDirect3DVertexBuffer9 *)com_host(ARG(2));
+    bool cached = st < 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.stream_valid & (1u << st)) &&
+        g_d3d9_sc.stream_val[st].vb == vb && g_d3d9_sc.stream_val[st].off == off &&
+        g_d3d9_sc.stream_val[st].stride == stride)
+        RET(D3D_OK, 5);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetStreamSource", 4);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetStreamSource, ARG(1), (IDirect3DVertexBuffer9 *)com_host(ARG(2)), ARG(3), ARG(4));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetStreamSource, st, vb, off, stride);
+    if (cached && SUCCEEDED(r)) {
+        g_d3d9_sc.stream_valid |= (1u << st);
+        g_d3d9_sc.stream_val[st] = {vb, off, stride};
+    }
     RET((uint32_t)r, 5);
 }
 
@@ -695,8 +736,13 @@ static void B_IDirect3DDevice9_GetStreamSourceFreq(CPU *c) {
 
 static void B_IDirect3DDevice9_SetIndices(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    auto *ib = (IDirect3DIndexBuffer9 *)com_host(ARG(1));
+    bool cached = g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.ptr_valid & 1u) && g_d3d9_sc.ib == ib)
+        RET(D3D_OK, 2);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetIndices", 1);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetIndices, (IDirect3DIndexBuffer9 *)com_host(ARG(1)));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetIndices, ib);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.ptr_valid |= 1u; g_d3d9_sc.ib = ib; }
     RET((uint32_t)r, 2);
 }
 
@@ -720,8 +766,13 @@ static void B_IDirect3DDevice9_CreatePixelShader(CPU *c) {
 
 static void B_IDirect3DDevice9_SetPixelShader(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    auto *ps = (IDirect3DPixelShader9 *)com_host(ARG(1));
+    bool cached = g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.ptr_valid & 8u) && g_d3d9_sc.ps == ps)
+        RET(D3D_OK, 2);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetPixelShader", 1);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShader, (IDirect3DPixelShader9 *)com_host(ARG(1)));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShader, ps);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.ptr_valid |= 8u; g_d3d9_sc.ps = ps; }
     RET((uint32_t)r, 2);
 }
 
@@ -1511,6 +1562,7 @@ static void B_IDirect3DStateBlock9_Apply(CPU *c) {
     IDirect3DStateBlock9 *self = (IDirect3DStateBlock9 *)com_host(ARG(0));
     if (g_d3d_trace) d3d_trace(c, "IDirect3DStateBlock9::Apply", 0);
     auto r = bridge_call(self, &IDirect3DStateBlock9::Apply);
+    g_d3d9_sc.invalidate();
     RET((uint32_t)r, 1);
 }
 

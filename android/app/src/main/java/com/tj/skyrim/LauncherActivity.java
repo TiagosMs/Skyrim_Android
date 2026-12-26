@@ -741,8 +741,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         drvActions.addView(deleteDriverBtn);
         driverPanel.addView(drvActions);
 
-        addSwitchRow(driverPanel, "gpu_turbo", "Modo Turbo GPU (Adreno)",
-                "Força clocks máximos da GPU (KGSL) no Snapdragon para menor oscilação", false);
+        addSwitchRow(driverPanel, "gpu_turbo", "Performance Hint Adreno (ADPF)",
+                "Usa Android Performance Hint + clock dinâmico KGSL (evita trava em 305 MHz)", true);
 
         LinearLayout hudPanel = makePanel(root, "Contador de FPS");
         addSpinnerRow(hudPanel, "fps_mode", "Exibição na tela", FPS_MODES, 1);
@@ -1836,8 +1836,13 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             // Larger audio cache avoids constant xWMA re-streaming/decoding churn
             put(ini, "Audio", "iAudioCacheSize", "8192");
             put(ini, "Audio", "uMaxSizeForCachedSound", "1048576");
-            // Keep Havok step capped at 60 Hz (16.66 ms) for stable physics
-            put(ini, "HAVOK", "fMaxTime", "0.0166");
+            // Match Havok physics step to target FPS (0.0333 for rock-solid 30 FPS, 0.0166 for 60 FPS)
+            int fpsTarget = FPS_LIMIT_V[Math.min(sel("fps_limit"), FPS_LIMIT_V.length - 1)];
+            String havokStep = (fpsTarget > 0 && fpsTarget <= 55)
+                    ? String.format(Locale.US, "%.4f", 1.0 / fpsTarget)
+                    : "0.0166";
+            put(ini, "HAVOK", "fMaxTime", havokStep);
+            put(ini, "HAVOK", "fMaxTimeComplex", havokStep);
             put(ini, "General", "bUseThreadedParticleSystem", "1");
             put(ini, "General", "bUseThreadedMorpher", "1");
             put(ini, "General", "bUseThreadedMeshes", "1");

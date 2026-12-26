@@ -18,4 +18,8 @@ namespace dxvk::wsi {
     const Rc<vk::InstanceFn>& vki,
           VkSurfaceKHR*       pSurface);
 
+#ifdef __ANDROID__
+  void* getNativeWindow(HWND hWindow);
+#endif
+
 }

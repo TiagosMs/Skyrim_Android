@@ -3,6 +3,9 @@
 #include "d3d9_monitor.h"
 
 #include "d3d9_hud.h"
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
 
 namespace dxvk {
 
@@ -288,6 +291,10 @@ namespace dxvk {
     m_dirty    |= recreate;
     m_dirty    |= m_presenter != nullptr &&
                  !m_presenter->hasSwapChain();
+#ifdef __ANDROID__
+    m_dirty    |= m_presenter != nullptr &&
+                  m_presenter->surfaceChanged();
+#endif
 
     m_vsync     = vsync;
 
@@ -303,8 +310,12 @@ namespace dxvk {
       // We aren't going to device loss simply because
       // 99% of D3D9 games don't handle this properly and
       // just end up crashing (like with alt-tab loss)
-      if (!m_presenter->hasSwapChain())
+      if (!m_presenter->hasSwapChain()) {
+#ifdef __ANDROID__
+        usleep(33000);
+#endif
         return D3D_OK;
+      }
 
       PresentImage(presentInterval);
       return D3D_OK;
@@ -813,6 +824,8 @@ namespace dxvk {
 
     for (uint32_t i = 0; i < SyncInterval || i < 1; i++) {
       SynchronizePresent();
+      if (!m_presenter->hasSwapChain())
+        return;
 
       // Presentation semaphores and WSI swap chain image
       vk::PresenterInfo info = m_presenter->info();
@@ -824,6 +837,8 @@ namespace dxvk {
 
       while (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) {
         RecreateSwapChain(m_vsync);
+        if (!m_presenter->hasSwapChain())
+          return;
         
         info = m_presenter->info();
         status = m_presenter->acquireNextImage(sync, imageIndex);

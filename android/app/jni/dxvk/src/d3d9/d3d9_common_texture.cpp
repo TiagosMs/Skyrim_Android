@@ -2,6 +2,7 @@
 
 #include "d3d9_util.h"
 #include "d3d9_device.h"
+#include <cstdlib>
 
 #include <algorithm>
 
@@ -29,6 +30,31 @@ namespace dxvk {
     }
 
     m_mapping = pDevice->LookupFormat(m_desc.Format);
+
+#ifdef __ANDROID__
+    // Adreno 650 TBDR GMEM optimization: halve 64-bit A16B16G16R16F HDR render target
+    // footprint/bandwidth (7.37 MB -> 3.68 MB at 720p) using native UBWC R11G11B10F.
+    if (m_desc.Format == D3D9Format::A16B16G16R16F &&
+       (m_desc.Usage & D3DUSAGE_RENDERTARGET) &&
+       !(m_desc.Usage & D3DUSAGE_DEPTHSTENCIL)) {
+      static bool s_r11g11b10f = []() {
+        const char* e = std::getenv("SKY_HDR_R11G11B10F");
+        return e && std::atoi(e) != 0;
+      }();
+      if (s_r11g11b10f) {
+        auto fp = pDevice->GetDXVKDevice()->adapter()->formatProperties(VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((fp.optimalTilingFeatures & need) == need) {
+          m_mapping.FormatColor = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+          m_mapping.FormatSrgb  = VK_FORMAT_UNDEFINED;
+        }
+      }
+    }
+#endif
 
     m_mapMode = DetermineMapMode();
     m_shadow  = DetermineShadowState();

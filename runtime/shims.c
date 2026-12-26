@@ -46,6 +46,9 @@ static int g_naddrs;
 void rt_register_data(const char *dll, const char *name, uint32_t addr) {
     char want[64];
     dll_base(dll, want, sizeof want);
+    /* Allow explicit native host overrides (e.g. ARM64 NEON d3dx9_42 math shims)
+     * to take precedence over recompiled DLL exports. */
+    if (find_shim(want, name)) return;
     if (g_naddrs >= MAX_ADDRS) rt_fatal("too many data imports");
     snprintf(g_addrs[g_naddrs].key, sizeof g_addrs[0].key, "%s!%s", want, name);
     g_addrs[g_naddrs++].addr = addr;

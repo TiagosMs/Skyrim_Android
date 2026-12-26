@@ -12,6 +12,7 @@
 #include "../dxvk/dxvk_spec_const.h"
 
 #include <cfloat>
+#include <cstdlib>
 
 namespace dxvk {
 
@@ -1044,6 +1045,18 @@ namespace dxvk {
           ptr = this->emitRegisterPtr(
             name.c_str(), DxsoScalarType::Float32, 4,
             m_module.constvec4f32(0.0f, 0.0f, 0.0f, 0.0f));
+#ifdef __ANDROID__
+          if (m_programInfo.type() == DxsoProgramTypes::PixelShader &&
+              m_analysis != nullptr && reg.id.num < 32 &&
+              !(m_analysis->highpTempMask & (1u << reg.id.num))) {
+            static bool s_fp16Ps = []() {
+              const char* e = std::getenv("SKY_FP16_PS");
+              return !e || std::atoi(e) != 0;
+            }();
+            if (s_fp16Ps)
+              m_module.decorate(ptr.id, spv::DecorationRelaxedPrecision);
+          }
+#endif
         }
         return ptr;
       }
@@ -1162,6 +1175,16 @@ namespace dxvk {
           m_interfaceSlots.outputSlots |= 1u << idx;
           m_module.decorateLocation(m_ps.oColor[idx].id, idx);
           m_module.decorateIndex(m_ps.oColor[idx].id, 0);
+#ifdef __ANDROID__
+          {
+            static bool s_fp16Ps = []() {
+              const char* e = std::getenv("SKY_FP16_PS");
+              return !e || std::atoi(e) != 0;
+            }();
+            if (s_fp16Ps)
+              m_module.decorate(m_ps.oColor[idx].id, spv::DecorationRelaxedPrecision);
+          }
+#endif
 
           m_entryPointInterfaces.push_back(m_ps.oColor[idx].id);
           m_usedRTs |= (1u << idx);
@@ -2133,6 +2156,34 @@ namespace dxvk {
         Logger::warn(str::format("DxsoCompiler::emitVectorAlu: unimplemented op ", opcode));
         return;
     }
+
+#ifdef __ANDROID__
+    // Decorate eligible Pixel Shader float ALU results with RelaxedPrecision so Turnip IR3
+    // emits native 2x-throughput FP16 half-ALU instructions on Adreno 650.
+    if (m_programInfo.type() == DxsoProgramTypes::PixelShader &&
+        result.type.ctype == DxsoScalarType::Float32 && result.id != 0) {
+      static bool s_fp16Ps = []() {
+        const char* e = std::getenv("SKY_FP16_PS");
+        return !e || std::atoi(e) != 0;
+      }();
+      if (s_fp16Ps) {
+        bool safeDst = ctx.dst.partialPrecision || ctx.dst.saturate
+                    || ctx.dst.id.type == DxsoRegisterType::ColorOut
+                    || (ctx.dst.id.type == DxsoRegisterType::Temp && m_analysis != nullptr &&
+                        ctx.dst.id.num < 32 && !(m_analysis->highpTempMask & (1u << ctx.dst.id.num)));
+        bool safeOp = opcode == DxsoOpcode::Add || opcode == DxsoOpcode::Sub
+                   || opcode == DxsoOpcode::Mul || opcode == DxsoOpcode::Mad
+                   || opcode == DxsoOpcode::Dp3 || opcode == DxsoOpcode::Dp4
+                   || opcode == DxsoOpcode::Dp2Add || opcode == DxsoOpcode::Lrp
+                   || opcode == DxsoOpcode::Min || opcode == DxsoOpcode::Max
+                   || opcode == DxsoOpcode::Abs || opcode == DxsoOpcode::Frc
+                   || opcode == DxsoOpcode::Cmp || opcode == DxsoOpcode::Cnd
+                   || opcode == DxsoOpcode::Slt || opcode == DxsoOpcode::Sge;
+        if (safeDst && safeOp)
+          m_module.decorate(result.id, spv::DecorationRelaxedPrecision);
+      }
+    }
+#endif
 
     this->emitDstStore(dst, result, mask, ctx.dst.saturate, emitPredicateLoad(ctx), ctx.dst.shift, ctx.dst.id);
   }

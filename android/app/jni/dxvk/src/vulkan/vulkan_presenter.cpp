@@ -1,4 +1,5 @@
 #include "vulkan_presenter.h"
+#include <cstdlib>
 
 #include "../dxvk/dxvk_format.h"
 #include "../wsi/wsi_presenter.h"
@@ -22,8 +23,20 @@ namespace dxvk::vk {
     }
 #endif
 
+#ifdef __ANDROID__
+    VkResult surfStatus = createSurface();
+    if (surfStatus == VK_ERROR_SURFACE_LOST_KHR) {
+      m_info.imageExtent = { 0, 0 };
+      m_info.imageCount  = 0;
+      m_info.format      = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+      return;
+    }
+    if (surfStatus != VK_SUCCESS)
+      throw DxvkError("Failed to create surface");
+#else
     if (createSurface() != VK_SUCCESS)
       throw DxvkError("Failed to create surface");
+#endif
 
     if (recreateSwapChain(desc) != VK_SUCCESS)
       throw DxvkError("Failed to create swap chain");
@@ -46,7 +59,16 @@ namespace dxvk::vk {
   }
 
 
+#ifdef __ANDROID__
+  bool Presenter::surfaceChanged() const {
+    return wsi::getNativeWindow(m_window) != m_nativeWindow;
+  }
+#endif
+
+
   VkResult Presenter::acquireNextImage(PresenterSync& sync, uint32_t& index) {
+    if (!m_swapchain)
+      return VK_ERROR_OUT_OF_DATE_KHR;
     sync = m_semaphores.at(m_frameIndex);
 
     // Don't acquire more than one image at a time
@@ -65,6 +87,8 @@ namespace dxvk::vk {
 
 
   VkResult Presenter::presentImage() {
+    if (!m_swapchain)
+      return VK_ERROR_OUT_OF_DATE_KHR;
     PresenterSync sync = m_semaphores.at(m_frameIndex);
 
     VkPresentInfoKHR info;
@@ -113,20 +137,60 @@ namespace dxvk::vk {
     std::vector<VkPresentModeKHR>   modes;
 
     VkResult status;
-    
-    if ((status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-        m_device.adapter, m_surface, &caps)) != VK_SUCCESS) {
+
+#ifdef __ANDROID__
+    // On Android sleep/resume, the OS destroys and recreates ANativeWindow while
+    // keeping the same SDL_Window*. Always rebind VkSurfaceKHR when the native
+    // window changed (or vanished while sleeping) without throwing DxvkError.
+    if (!m_surface || surfaceChanged()) {
+      destroySurface();
+      status = createSurface();
       if (status == VK_ERROR_SURFACE_LOST_KHR) {
-        // Recreate the surface and try again.
-        if (m_surface)
-          destroySurface();
-        if ((status = createSurface()) != VK_SUCCESS)
-          return status;
-        status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-            m_device.adapter, m_surface, &caps);
+        m_info.imageExtent = { 0, 0 };
+        m_info.imageCount  = 0;
+        m_info.format      = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+        return VK_SUCCESS;
       }
       if (status != VK_SUCCESS)
         return status;
+    }
+#endif
+
+    if ((status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+        m_device.adapter, m_surface, &caps)) != VK_SUCCESS) {
+      if (status == VK_ERROR_SURFACE_LOST_KHR
+#ifdef __ANDROID__
+       || status == VK_ERROR_OUT_OF_DATE_KHR
+#endif
+      ) {
+        // Recreate the surface and try again.
+        destroySurface();
+        if ((status = createSurface()) != VK_SUCCESS) {
+#ifdef __ANDROID__
+          if (status == VK_ERROR_SURFACE_LOST_KHR) {
+            m_info.imageExtent = { 0, 0 };
+            m_info.imageCount  = 0;
+            m_info.format      = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+            return VK_SUCCESS;
+          }
+#endif
+          return status;
+        }
+        status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+            m_device.adapter, m_surface, &caps);
+      }
+      if (status != VK_SUCCESS) {
+#ifdef __ANDROID__
+        if (status == VK_ERROR_SURFACE_LOST_KHR || status == VK_ERROR_OUT_OF_DATE_KHR) {
+          destroySurface();
+          m_info.imageExtent = { 0, 0 };
+          m_info.imageCount  = 0;
+          m_info.format      = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+          return VK_SUCCESS;
+        }
+#endif
+        return status;
+      }
     }
 
     if ((status = getSupportedFormats(formats, desc)) != VK_SUCCESS)
@@ -185,8 +249,20 @@ namespace dxvk::vk {
       "\n  Exclusive FS: ", desc.fullScreenExclusive));
     
     if ((status = m_vkd->vkCreateSwapchainKHR(m_vkd->device(),
-        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS)
+        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS) {
+#ifdef __ANDROID__
+      if (status == VK_ERROR_SURFACE_LOST_KHR || status == VK_ERROR_OUT_OF_DATE_KHR ||
+          status == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+        destroySwapchain();
+        destroySurface();
+        m_info.imageExtent = { 0, 0 };
+        m_info.imageCount  = 0;
+        m_info.format      = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+        return VK_SUCCESS;
+      }
+#endif
       return status;
+    }
     
     // Acquire images and create views
     std::vector<VkImage> images;
@@ -418,6 +494,20 @@ namespace dxvk::vk {
   VkExtent2D Presenter::pickImageExtent(
     const VkSurfaceCapabilitiesKHR& caps,
           VkExtent2D                desired) {
+#ifdef __ANDROID__
+    if (const char* hw = std::getenv("SKY_HWC_W")) {
+      if (const char* hh = std::getenv("SKY_HWC_H")) {
+        uint32_t w = uint32_t(std::atoi(hw));
+        uint32_t h = uint32_t(std::atoi(hh));
+        if (w >= 320 && h >= 240) {
+          VkExtent2D hwc;
+          hwc.width  = clamp(w, caps.minImageExtent.width,  caps.maxImageExtent.width);
+          hwc.height = clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height);
+          return hwc;
+        }
+      }
+    }
+#endif
     if (caps.currentExtent.width != std::numeric_limits<uint32_t>::max())
       return caps.currentExtent;
     
@@ -448,22 +538,39 @@ namespace dxvk::vk {
 
 
   VkResult Presenter::createSurface() {
+#ifdef __ANDROID__
+    void* nw = wsi::getNativeWindow(m_window);
+    if (!nw) {
+      m_nativeWindow = nullptr;
+      return VK_ERROR_SURFACE_LOST_KHR;
+    }
+#endif
     VkResult status = wsi::createSurface(m_window, m_vki, &m_surface);
     
-    if (status != VK_SUCCESS)
+    if (status != VK_SUCCESS) {
+      m_surface = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+      m_nativeWindow = nullptr;
+#endif
       return status;
+    }
     
     VkBool32 supportStatus = VK_FALSE;
 
     if ((status = m_vki->vkGetPhysicalDeviceSurfaceSupportKHR(m_device.adapter,
-        m_device.queueFamily, m_surface, &supportStatus)) != VK_SUCCESS)
+        m_device.queueFamily, m_surface, &supportStatus)) != VK_SUCCESS) {
+      destroySurface();
       return status;
+    }
     
     if (!supportStatus) {
-      m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
+      destroySurface();
       return VK_ERROR_OUT_OF_HOST_MEMORY; // just abuse this
     }
 
+#ifdef __ANDROID__
+    m_nativeWindow = nw;
+#endif
     return VK_SUCCESS;
   }
 
@@ -487,7 +594,13 @@ namespace dxvk::vk {
 
 
   void Presenter::destroySurface() {
-    m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
+    if (m_surface) {
+      m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
+      m_surface = VK_NULL_HANDLE;
+    }
+#ifdef __ANDROID__
+    m_nativeWindow = nullptr;
+#endif
   }
 
 }

@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -276,6 +279,128 @@ static inline uint64_t mmx_pmaddwd(uint64_t a_, uint64_t b_) {
     r.v[1] = a.v[2] * b.v[2] + a.v[3] * b.v[3];
     return r.q;
 }
+
+/* ---- ARM64 NEON SSE/SSE2 vector helpers (replaces 50k+ scalar loops in lifted code) ---- */
+#if defined(__aarch64__)
+static inline void sse_addps(Xmm *d, Xmm s) { vst1q_f32(d->f, vaddq_f32(vld1q_f32(d->f), vld1q_f32(s.f))); }
+static inline void sse_subps(Xmm *d, Xmm s) { vst1q_f32(d->f, vsubq_f32(vld1q_f32(d->f), vld1q_f32(s.f))); }
+static inline void sse_mulps(Xmm *d, Xmm s) { vst1q_f32(d->f, vmulq_f32(vld1q_f32(d->f), vld1q_f32(s.f))); }
+static inline void sse_divps(Xmm *d, Xmm s) { vst1q_f32(d->f, vdivq_f32(vld1q_f32(d->f), vld1q_f32(s.f))); }
+static inline void sse_sqrtps(Xmm *d, Xmm s) { vst1q_f32(d->f, vsqrtq_f32(vld1q_f32(s.f))); }
+static inline void sse_rcpps(Xmm *d, Xmm s) { vst1q_f32(d->f, vdivq_f32(vdupq_n_f32(1.0f), vld1q_f32(s.f))); }
+static inline void sse_rsqrtps(Xmm *d, Xmm s) { vst1q_f32(d->f, vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(vld1q_f32(s.f)))); }
+static inline void sse_addpd(Xmm *d, Xmm s) { vst1q_f64(d->d, vaddq_f64(vld1q_f64(d->d), vld1q_f64(s.d))); }
+static inline void sse_subpd(Xmm *d, Xmm s) { vst1q_f64(d->d, vsubq_f64(vld1q_f64(d->d), vld1q_f64(s.d))); }
+static inline void sse_mulpd(Xmm *d, Xmm s) { vst1q_f64(d->d, vmulq_f64(vld1q_f64(d->d), vld1q_f64(s.d))); }
+static inline void sse_divpd(Xmm *d, Xmm s) { vst1q_f64(d->d, vdivq_f64(vld1q_f64(d->d), vld1q_f64(s.d))); }
+static inline void sse_minps(Xmm *d, Xmm s) {
+    float32x4_t a = vld1q_f32(d->f), b = vld1q_f32(s.f);
+    vst1q_f32(d->f, vbslq_f32(vcltq_f32(a, b), a, b));
+}
+static inline void sse_maxps(Xmm *d, Xmm s) {
+    float32x4_t a = vld1q_f32(d->f), b = vld1q_f32(s.f);
+    vst1q_f32(d->f, vbslq_f32(vcgtq_f32(a, b), a, b));
+}
+static inline void sse_and(Xmm *d, Xmm s) { vst1q_u64(d->q, vandq_u64(vld1q_u64(d->q), vld1q_u64(s.q))); }
+static inline void sse_or(Xmm *d, Xmm s)  { vst1q_u64(d->q, vorrq_u64(vld1q_u64(d->q), vld1q_u64(s.q))); }
+static inline void sse_xor(Xmm *d, Xmm s) { vst1q_u64(d->q, veorq_u64(vld1q_u64(d->q), vld1q_u64(s.q))); }
+static inline void sse_andn(Xmm *d, Xmm s) { vst1q_u64(d->q, vbicq_u64(vld1q_u64(s.q), vld1q_u64(d->q))); }
+static inline void sse_unpcklps(Xmm *d, Xmm s) { vst1q_u32(d->u, vzip1q_u32(vld1q_u32(d->u), vld1q_u32(s.u))); }
+static inline void sse_unpckhps(Xmm *d, Xmm s) { vst1q_u32(d->u, vzip2q_u32(vld1q_u32(d->u), vld1q_u32(s.u))); }
+static inline void sse_cvtdq2ps(Xmm *d, Xmm s) { vst1q_f32(d->f, vcvtq_f32_s32(vld1q_s32(s.i))); }
+static inline void sse_cvtps2dq(Xmm *d, Xmm s) {
+    float32x4_t v = vld1q_f32(s.f);
+    int32x4_t r = vcvtnq_s32_f32(v);
+    uint32x4_t ok = vandq_u32(vcgeq_f32(v, vdupq_n_f32(-2147483648.0f)), vcltq_f32(v, vdupq_n_f32(2147483648.0f)));
+    vst1q_s32(d->i, vbslq_s32(ok, r, vdupq_n_s32(INT32_MIN)));
+}
+static inline void sse_cvttps2dq(Xmm *d, Xmm s) {
+    float32x4_t v = vld1q_f32(s.f);
+    int32x4_t r = vcvtq_s32_f32(v);
+    uint32x4_t ok = vandq_u32(vcgeq_f32(v, vdupq_n_f32(-2147483648.0f)), vcltq_f32(v, vdupq_n_f32(2147483648.0f)));
+    vst1q_s32(d->i, vbslq_s32(ok, r, vdupq_n_s32(INT32_MIN)));
+}
+static inline void sse_paddd(Xmm *d, Xmm s) { vst1q_u32(d->u, vaddq_u32(vld1q_u32(d->u), vld1q_u32(s.u))); }
+static inline void sse_psubd(Xmm *d, Xmm s) { vst1q_u32(d->u, vsubq_u32(vld1q_u32(d->u), vld1q_u32(s.u))); }
+static inline void sse_paddq(Xmm *d, Xmm s) { vst1q_u64(d->q, vaddq_u64(vld1q_u64(d->q), vld1q_u64(s.q))); }
+static inline void sse_psubq(Xmm *d, Xmm s) { vst1q_u64(d->q, vsubq_u64(vld1q_u64(d->q), vld1q_u64(s.q))); }
+static inline void sse_paddw(Xmm *d, Xmm s) { vst1q_u16(d->w, vaddq_u16(vld1q_u16(d->w), vld1q_u16(s.w))); }
+static inline void sse_psubw(Xmm *d, Xmm s) { vst1q_u16(d->w, vsubq_u16(vld1q_u16(d->w), vld1q_u16(s.w))); }
+static inline void sse_pmullw(Xmm *d, Xmm s) { vst1q_u16(d->w, vmulq_u16(vld1q_u16(d->w), vld1q_u16(s.w))); }
+static inline void sse_pmaxsw(Xmm *d, Xmm s) {
+    vst1q_s16((int16_t *)d->w, vmaxq_s16(vld1q_s16((const int16_t *)d->w), vld1q_s16((const int16_t *)s.w)));
+}
+static inline void sse_pminsw(Xmm *d, Xmm s) {
+    vst1q_s16((int16_t *)d->w, vminq_s16(vld1q_s16((const int16_t *)d->w), vld1q_s16((const int16_t *)s.w)));
+}
+static inline void sse_pcmpeqd(Xmm *d, Xmm s) { vst1q_u32(d->u, vceqq_u32(vld1q_u32(d->u), vld1q_u32(s.u))); }
+static inline void sse_pcmpgtd(Xmm *d, Xmm s) { vst1q_u32(d->u, vcgtq_s32(vld1q_s32(d->i), vld1q_s32(s.i))); }
+static inline void sse_pcmpeqw(Xmm *d, Xmm s) { vst1q_u16(d->w, vceqq_u16(vld1q_u16(d->w), vld1q_u16(s.w))); }
+static inline void sse_packuswb(Xmm *d, Xmm s) {
+    vst1q_u8(d->b, vcombine_u8(vqmovun_s16(vld1q_s16((const int16_t *)d->w)),
+                               vqmovun_s16(vld1q_s16((const int16_t *)s.w))));
+}
+static inline void sse_packsswb(Xmm *d, Xmm s) {
+    vst1q_s8((int8_t *)d->b, vcombine_s8(vqmovn_s16(vld1q_s16((const int16_t *)d->w)),
+                                         vqmovn_s16(vld1q_s16((const int16_t *)s.w))));
+}
+static inline void sse_packssdw(Xmm *d, Xmm s) {
+    vst1q_s16((int16_t *)d->w, vcombine_s16(vqmovn_s32(vld1q_s32(d->i)), vqmovn_s32(vld1q_s32(s.i))));
+}
+static inline uint32_t sse_movmskps(Xmm s) {
+    static const uint32_t k_bits[4] = {1u, 2u, 4u, 8u};
+    uint32x4_t m = vshrq_n_u32(vld1q_u32(s.u), 31);
+    return vaddvq_u32(vmulq_u32(m, vld1q_u32(k_bits)));
+}
+static inline uint32_t sse_pmovmskb(Xmm s) {
+    static const uint8_t k_lo[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t b = vshrq_n_u8(vld1q_u8(s.b), 7);
+    uint8x8_t w = vld1_u8(k_lo);
+    uint32_t lo = vaddv_u8(vmul_u8(vget_low_u8(b), w));
+    uint32_t hi = vaddv_u8(vmul_u8(vget_high_u8(b), w));
+    return lo | (hi << 8);
+}
+#else
+static inline void sse_addps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] += s.f[k]; }
+static inline void sse_subps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] -= s.f[k]; }
+static inline void sse_mulps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] *= s.f[k]; }
+static inline void sse_divps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] /= s.f[k]; }
+static inline void sse_sqrtps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = sqrtf(s.f[k]); }
+static inline void sse_rcpps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = 1.0f / s.f[k]; }
+static inline void sse_rsqrtps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = 1.0f / sqrtf(s.f[k]); }
+static inline void sse_addpd(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->d[k] += s.d[k]; }
+static inline void sse_subpd(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->d[k] -= s.d[k]; }
+static inline void sse_mulpd(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->d[k] *= s.d[k]; }
+static inline void sse_divpd(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->d[k] /= s.d[k]; }
+static inline void sse_minps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = d->f[k] < s.f[k] ? d->f[k] : s.f[k]; }
+static inline void sse_maxps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = d->f[k] > s.f[k] ? d->f[k] : s.f[k]; }
+static inline void sse_and(Xmm *d, Xmm s) { d->q[0] &= s.q[0]; d->q[1] &= s.q[1]; }
+static inline void sse_or(Xmm *d, Xmm s)  { d->q[0] |= s.q[0]; d->q[1] |= s.q[1]; }
+static inline void sse_xor(Xmm *d, Xmm s) { d->q[0] ^= s.q[0]; d->q[1] ^= s.q[1]; }
+static inline void sse_andn(Xmm *d, Xmm s) { d->q[0] = ~d->q[0] & s.q[0]; d->q[1] = ~d->q[1] & s.q[1]; }
+static inline void sse_unpcklps(Xmm *d, Xmm s) { Xmm a = *d; d->u[0] = a.u[0]; d->u[1] = s.u[0]; d->u[2] = a.u[1]; d->u[3] = s.u[1]; }
+static inline void sse_unpckhps(Xmm *d, Xmm s) { Xmm a = *d; d->u[0] = a.u[2]; d->u[1] = s.u[2]; d->u[2] = a.u[3]; d->u[3] = s.u[3]; }
+static inline void sse_cvtdq2ps(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->f[k] = (float)s.i[k]; }
+static inline void sse_cvtps2dq(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->i[k] = cvt_f2i(nearbyintf(s.f[k])); }
+static inline void sse_cvttps2dq(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->i[k] = cvt_f2i(truncf(s.f[k])); }
+static inline void sse_paddd(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->u[k] += s.u[k]; }
+static inline void sse_psubd(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->u[k] -= s.u[k]; }
+static inline void sse_paddq(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->q[k] += s.q[k]; }
+static inline void sse_psubq(Xmm *d, Xmm s) { for (int k = 0; k < 2; k++) d->q[k] -= s.q[k]; }
+static inline void sse_paddw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) d->w[k] += s.w[k]; }
+static inline void sse_psubw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) d->w[k] -= s.w[k]; }
+static inline void sse_pmullw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) d->w[k] = (uint16_t)((int16_t)d->w[k] * (int16_t)s.w[k]); }
+static inline void sse_pmaxsw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) if ((int16_t)s.w[k] > (int16_t)d->w[k]) d->w[k] = s.w[k]; }
+static inline void sse_pminsw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) if ((int16_t)s.w[k] < (int16_t)d->w[k]) d->w[k] = s.w[k]; }
+static inline void sse_pcmpeqd(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->u[k] = d->u[k] == s.u[k] ? ~0u : 0; }
+static inline void sse_pcmpgtd(Xmm *d, Xmm s) { for (int k = 0; k < 4; k++) d->u[k] = d->i[k] > s.i[k] ? ~0u : 0; }
+static inline void sse_pcmpeqw(Xmm *d, Xmm s) { for (int k = 0; k < 8; k++) d->w[k] = d->w[k] == s.w[k] ? 0xFFFF : 0; }
+static inline void sse_packuswb(Xmm *d, Xmm s) { Xmm a = *d; for (int k = 0; k < 16; k++) d->b[k] = satu8((int16_t)(k < 8 ? a.w[k] : s.w[k - 8])); }
+static inline void sse_packsswb(Xmm *d, Xmm s) { Xmm a = *d; for (int k = 0; k < 16; k++) { int16_t v = (int16_t)(k < 8 ? a.w[k] : s.w[k - 8]); d->b[k] = (uint8_t)(v > 127 ? 127 : v < -128 ? -128 : v); } }
+static inline void sse_packssdw(Xmm *d, Xmm s) { Xmm a = *d; for (int k = 0; k < 8; k++) d->w[k] = (uint16_t)sat16(k < 4 ? a.i[k] : s.i[k - 4]); }
+static inline uint32_t sse_movmskps(Xmm s) { return (s.u[0] >> 31) | ((s.u[1] >> 31) << 1) | ((s.u[2] >> 31) << 2) | ((s.u[3] >> 31) << 3); }
+static inline uint32_t sse_pmovmskb(Xmm s) { uint32_t m = 0; for (int k = 0; k < 16; k++) m |= (uint32_t)(s.b[k] >> 7) << k; return m; }
+#endif
 
 /* ---- runtime services ---- */
 typedef void (*GuestFn)(CPU *c);

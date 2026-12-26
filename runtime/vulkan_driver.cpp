@@ -8,7 +8,9 @@
 
 #ifdef __ANDROID__
 #include <dlfcn.h>
+#include <pthread.h>
 #include <string>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <adrenotools/driver.h>
@@ -91,29 +93,92 @@ int read_sysfs_int(const char *path) {
 void restore_turbo_on_exit(void) {
     adrenotools_set_turbo(false);
 }
+
+/* Android Performance Hint API (ADPF, API 31+) loaded dynamically via dlsym
+ * so minSdk stays 28 while Snapdragon 865 / Android 12-14 PowerHAL receives
+ * exact frame-duration hints (33.33 ms for 30 FPS) without freezing KGSL. */
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+using PFN_GetMgr       = APerformanceHintManager* (*)();
+using PFN_CreateSess   = APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
+using PFN_ReportActual = int (*)(APerformanceHintSession*, int64_t);
+using PFN_UpdateTarget = int (*)(APerformanceHintSession*, int64_t);
+using PFN_CloseSess    = void (*)(APerformanceHintSession*);
+
+static APerformanceHintSession *g_adpf_sess = nullptr;
+static PFN_ReportActual         g_adpf_report = nullptr;
+static PFN_UpdateTarget         g_adpf_update = nullptr;
+static int64_t                  g_adpf_target_ns = 0;
+static int64_t                  g_adpf_last_present_ns = 0;
+static bool                     g_adpf_tried = false;
+static bool                     g_adpf_enabled = true;
+
+static int64_t mono_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 } // namespace
+
+extern "C" void rt_adpf_report_frame(int target_fps) {
+    if (!g_adpf_enabled) return;
+    int64_t now = mono_ns();
+    int64_t want_ns = (target_fps > 0 && target_fps <= 240)
+        ? (1000000000LL / target_fps)
+        : 33333333LL;
+    if (!g_adpf_tried) {
+        g_adpf_tried = true;
+        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (lib) {
+            auto pGetMgr = reinterpret_cast<PFN_GetMgr>(dlsym(lib, "APerformanceHint_getManager"));
+            auto pCreate = reinterpret_cast<PFN_CreateSess>(dlsym(lib, "APerformanceHint_createSession"));
+            g_adpf_report = reinterpret_cast<PFN_ReportActual>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+            g_adpf_update = reinterpret_cast<PFN_UpdateTarget>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
+            if (pGetMgr && pCreate && g_adpf_report) {
+                APerformanceHintManager *mgr = pGetMgr();
+                if (mgr) {
+                    int32_t tid = (int32_t)gettid();
+                    g_adpf_sess = pCreate(mgr, &tid, 1, want_ns);
+                    g_adpf_target_ns = want_ns;
+                    if (g_adpf_sess)
+                        LOG("adpf: PerformanceHint session active (tid=%d, target=%.2f ms)",
+                            tid, (double)want_ns / 1e6);
+                }
+            }
+        }
+        g_adpf_last_present_ns = now;
+        return;
+    }
+    if (g_adpf_sess && g_adpf_report) {
+        if (want_ns != g_adpf_target_ns && g_adpf_update) {
+            g_adpf_update(g_adpf_sess, want_ns);
+            g_adpf_target_ns = want_ns;
+        }
+        int64_t dt = now - g_adpf_last_present_ns;
+        if (dt > 1000000LL && dt < 250000000LL)
+            g_adpf_report(g_adpf_sess, dt);
+    }
+    g_adpf_last_present_ns = now;
+}
 
 extern "C" void rt_init_vulkan_driver(const char *save_dir) {
     const char *turbo = getenv("SKYRIM_ADRENO_TURBO");
-    if (turbo && atoi(turbo) != 0) {
+    g_adpf_enabled = (!turbo || atoi(turbo) != 0);
+    const char *force_kgsl = getenv("SKYRIM_FORCE_KGSL_PWRCTRL");
+    /* On Snapdragon 865 handheld kernels (e.g. MANGMI Pocket_Max), KGSL_PROP_PWRCTRL=0
+     * momentarily pulses 800 MHz then disables msm-adreno-tz devfreq and freezes the GPU
+     * permanently at 305 MHz (idle min clock). Always restore PWRCTRL=1 (dynamic scaling)
+     * unless SKYRIM_FORCE_KGSL_PWRCTRL=1 is explicitly requested, and use ADPF instead. */
+    if (force_kgsl && atoi(force_kgsl) != 0) {
         adrenotools_set_turbo(true);
-        usleep(15000);
-        int cur = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/clock_mhz");
-        int minc = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/min_clock_mhz");
-        int maxc = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/max_clock_mhz");
-        if (cur > 0 && minc > 0 && cur <= minc + 20) {
-            /* On some Snapdragon kernels (e.g. MANGMI Pocket_Max SD865), KGSL_PROP_PWRCTRL=0
-             * disables devfreq while stuck at idle min clock (305 MHz) instead of boosting! */
-            adrenotools_set_turbo(false);
-            LOG("vulkan: Adreno turbo froze GPU at %d MHz (min=%d max=%d) — reverted to dynamic KGSL scaling",
-                cur, minc, maxc);
-        } else {
-            atexit(restore_turbo_on_exit);
-            LOG("vulkan: Adreno GPU turbo mode enabled (%d MHz / max %d MHz)", cur, maxc);
-        }
+        atexit(restore_turbo_on_exit);
+        LOG("vulkan: forced KGSL_PROP_PWRCTRL=0");
     } else {
-        /* Always clear any sticky kernel-wide KGSL_PROP_PWRCTRL=0 state left by prior runs. */
         adrenotools_set_turbo(false);
+        int cur = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/clock_mhz");
+        int maxc = read_sysfs_int("/sys/class/kgsl/kgsl-3d0/max_clock_mhz");
+        LOG("vulkan: KGSL dynamic scaling unlocked (cur=%d MHz, max=%d MHz, ADPF=%s)",
+            cur, maxc, g_adpf_enabled ? "on" : "off");
     }
 
     const char *hook_env = getenv("SKYRIM_HOOK_LIB_DIR");

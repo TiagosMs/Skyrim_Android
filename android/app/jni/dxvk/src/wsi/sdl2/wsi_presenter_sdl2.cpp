@@ -4,6 +4,8 @@
 #include <SDL2/SDL_vulkan.h>
 #ifdef __ANDROID__
 #include <SDL2/SDL_syswm.h>
+#include <cstdlib>
+#include <dlfcn.h>
 #endif
 
 #include <wsi/native_wsi.h>
@@ -27,24 +29,58 @@ namespace {
 
 namespace dxvk::wsi {
 
+#ifdef __ANDROID__
+  void* getNativeWindow(HWND hWindow) {
+    NativeSurface ns;
+    if (nativeSurface(hWindow, &ns))
+      return ns.window;
+    SDL_Window* window = fromHwnd(hWindow);
+    SDL_SysWMinfo wmInfo;
+    SDL_VERSION(&wmInfo.version);
+    if (window && SDL_GetWindowWMInfo(window, &wmInfo))
+      return wmInfo.info.android.window;
+    return nullptr;
+  }
+#endif
+
   VkResult createSurface(
           HWND                hWindow,
     const Rc<vk::InstanceFn>& vki,
           VkSurfaceKHR*       pSurface) {
 #ifdef __ANDROID__
-    void* nativeWin = nullptr;
     NativeSurface ns;
-    if (nativeSurface(hWindow, &ns)) {
-      nativeWin = ns.window;
-    } else {
-      SDL_Window* window = fromHwnd(hWindow);
-      SDL_SysWMinfo wmInfo;
-      SDL_VERSION(&wmInfo.version);
-      if (window && SDL_GetWindowWMInfo(window, &wmInfo))
-        nativeWin = wmInfo.info.android.window;
-    }
+    bool isCustomSurface = nativeSurface(hWindow, &ns);
+    void* nativeWin = isCustomSurface ? ns.window : getNativeWindow(hWindow);
     if (!nativeWin)
       return VK_ERROR_SURFACE_LOST_KHR;
+
+    // Re-apply HWC hardware-upscale buffer geometry and SurfaceFlinger frame rate
+    // whenever a new ANativeWindow is created (including after Android sleep/resume).
+    if (!isCustomSurface) {
+      if (const char* hw = std::getenv("SKY_HWC_W")) {
+        if (const char* hh = std::getenv("SKY_HWC_H")) {
+          int iw = std::atoi(hw), ih = std::atoi(hh);
+          if (iw >= 320 && ih >= 240) {
+            using PFN_SetGeom = int32_t (*)(void*, int32_t, int32_t, int32_t);
+            static PFN_SetGeom pSetGeom =
+                reinterpret_cast<PFN_SetGeom>(dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersGeometry"));
+            if (pSetGeom)
+              pSetGeom(nativeWin, iw, ih, 0);
+          }
+        }
+      }
+      if (const char* fr = std::getenv("DXVK_FRAME_RATE")) {
+        int fps = std::atoi(fr);
+        if (fps > 0 && fps <= 144) {
+          using PFN_SetFrameRate = int32_t (*)(void*, float, int8_t);
+          static PFN_SetFrameRate pSetFrameRate =
+              reinterpret_cast<PFN_SetFrameRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+          if (pSetFrameRate)
+            pSetFrameRate(nativeWin, float(fps), 1);
+        }
+      }
+    }
+
     auto create = reinterpret_cast<PFN_CreateAndroidSurface>(
       vki->sym("vkCreateAndroidSurfaceKHR"));
     if (!create)
