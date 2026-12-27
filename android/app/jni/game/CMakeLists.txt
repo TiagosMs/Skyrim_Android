@@ -15,13 +15,16 @@ if(LB_STRICT_ORDER)
 endif()
 # Tuned for Snapdragon 865 (Kryo 585 / Cortex-A77, ARMv8.2-A w/ LSE, RCPC, dotprod, FP16).
 # -fvisibility=hidden -fno-plt eliminates GOT/PLT indirection across 96k lifted functions.
+# -ffunction-sections -fdata-sections enables LLD --gc-sections and --icf=safe code folding.
 target_compile_options(lbgen PRIVATE -std=gnu11 -O2
     -march=armv8.2-a+lse+rcpc+dotprod+fp16 -mtune=cortex-a77
-    -g0 -fno-strict-aliasing -fwrapv -fsigned-char -w -fPIC -fvisibility=hidden -fno-plt)
-# The lifted D3DCompiler runs every runtime shader compile (on the phone's GPU
-# path): build it with full optimisation. Everything is -O2 now (speed).
-file(GLOB D3DC_SRC ${PORT}/gen/x3da_*.c)
-set_source_files_properties(${D3DC_SRC} PROPERTIES COMPILE_OPTIONS "-O2")
+    -g0 -fno-strict-aliasing -fwrapv -fsigned-char -w -fPIC -fvisibility=hidden -fno-plt
+    -ffunction-sections -fdata-sections)
+# Compile cold lifted DLL modules (d3dx9 texture loader, bink video, X3DAudio) with -Oz
+# to slash libmain.so footprint and keep L1i/L2 cache hot for TESV.exe gameplay code
+# (the 9 hot d3dx9 math functions are native ARM64 NEON at -O3 in skyrim_shims.c).
+file(GLOB COLD_LIFT_SRC ${PORT}/gen/d3dx9_*.c ${PORT}/gen/bink_*.c ${PORT}/gen/x3da_*.c)
+set_source_files_properties(${COLD_LIFT_SRC} PROPERTIES COMPILE_OPTIONS "-Oz")
 
 add_library(main SHARED ${RT_SRC} ${RT_CXX} $<TARGET_OBJECTS:lbgen>)
 target_include_directories(main PRIVATE ${PORT}/runtime ${PORT}/gen ../sdlinc
@@ -30,8 +33,10 @@ target_compile_definitions(main PRIVATE DXVK_NATIVE GAME_SKYRIM)
 target_compile_options(main PRIVATE -O3
     -march=armv8.2-a+lse+rcpc+dotprod+fp16 -mtune=cortex-a77
     -fno-strict-aliasing -fwrapv -fsigned-char -Wno-everything -fno-plt
+    -ffunction-sections -fdata-sections
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
-target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m $<$<BOOL:${ANDROID}>:adrenotools> $<$<BOOL:${ANDROID}>:dl> $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
+target_link_options(main PRIVATE -Wl,--gc-sections -Wl,--icf=safe)
+target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m z $<$<BOOL:${ANDROID}>:adrenotools> $<$<BOOL:${ANDROID}>:dl> $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
 
 # Minimal static FFmpeg (wmav1/wmav2/wmapro) for Skyrim xWMA voice & music decoding.
 set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../ffmpeg")

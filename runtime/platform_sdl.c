@@ -14,6 +14,16 @@ static SDL_Window *g_window;
 static int g_frames;
 static void load_key_script(void);
 
+static int SDLCALL lifecycle_watch(void *ud, SDL_Event *e) {
+    (void)ud;
+    extern void xaudio2_set_suspended(int suspended);
+    if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_DIDENTERBACKGROUND)
+        xaudio2_set_suspended(1);
+    else if (e->type == SDL_APP_DIDENTERFOREGROUND)
+        xaudio2_set_suspended(0);
+    return 1;
+}
+
 void platform_init(void) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
@@ -24,8 +34,15 @@ void platform_init(void) {
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "1");
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_EVENTS) != 0)
+#ifdef __ANDROID__
+    /* XAudio2 opens libaaudio.so directly with a lock-free RT callback; keep SDL audio lazy. */
+    Uint32 init_flags = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_EVENTS;
+#else
+    Uint32 init_flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_EVENTS;
+#endif
+    if (SDL_Init(init_flags) != 0)
         rt_fatal("SDL_Init: %s", SDL_GetError());
+    SDL_AddEventWatch(lifecycle_watch, NULL);
     { extern void input_init_devices(void); input_init_devices(); }
     int w = 1280, h = 720;
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN;

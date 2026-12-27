@@ -28,8 +28,8 @@ android {
         buildConfigField "long", "EXPECTED_EXE_IMAGESIZE", "${expectedExeSize}L"
         minSdkVersion 28
         targetSdkVersion 29  // legacy storage: plain file access with the normal storage prompt
-        versionCode 24
-        versionName dual ? "0.22-dual" : "0.22"
+        versionCode 25
+        versionName dual ? "0.23-dual" : "0.23"
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28"

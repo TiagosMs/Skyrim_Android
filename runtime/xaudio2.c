@@ -13,6 +13,13 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#ifdef __ANDROID__
+#include <aaudio/AAudio.h>
+#include <dlfcn.h>
+#endif
 #ifdef HAVE_FFMPEG_WMA
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
@@ -593,6 +600,89 @@ static void route(Voice *v, const float *in, int frames) {
         }
         memcpy(v->prev_m[i], m, sizeof(float) * (size_t)nmat);
         if (!any_gain || f_start >= frames) continue;
+#if defined(__aarch64__)
+        if (sc == 1 && dc_n == 6) {
+            float32x4_t g03 = vld1q_f32(m);
+            float32x2_t g45 = vld1_f32(m + 4);
+            for (int f = f_start; f < frames; f++) {
+                float x = in[f];
+                float *a = acc + (size_t)f * 6;
+                vst1q_f32(a, vfmaq_n_f32(vld1q_f32(a), g03, x));
+                vst1_f32(a + 4, vfma_n_f32(vld1_f32(a + 4), g45, x));
+            }
+        } else if (sc == 2 && dc_n == 6) {
+            float g0_arr[6] = {m[0], m[2], m[4], m[6], m[8], m[10]};
+            float g1_arr[6] = {m[1], m[3], m[5], m[7], m[9], m[11]};
+            float32x4_t g0_03 = vld1q_f32(g0_arr), g1_03 = vld1q_f32(g1_arr);
+            float32x2_t g0_45 = vld1_f32(g0_arr + 4), g1_45 = vld1_f32(g1_arr + 4);
+            for (int f = f_start; f < frames; f++) {
+                float x0 = in[2 * f], x1 = in[2 * f + 1];
+                float *a = acc + (size_t)f * 6;
+                float32x4_t v03 = vfmaq_n_f32(vld1q_f32(a), g0_03, x0);
+                v03 = vfmaq_n_f32(v03, g1_03, x1);
+                vst1q_f32(a, v03);
+                float32x2_t v45 = vfma_n_f32(vld1_f32(a + 4), g0_45, x0);
+                v45 = vfma_n_f32(v45, g1_45, x1);
+                vst1_f32(a + 4, v45);
+            }
+        } else if (sc == 1 && dc_n == 2) {
+            float g0 = m[0], g1 = m[1];
+            int f = f_start;
+            float32x4_t vg0 = vdupq_n_f32(g0), vg1 = vdupq_n_f32(g1);
+            for (; f + 4 <= frames; f += 4) {
+                float32x4_t x = vld1q_f32(in + f);
+                float32x4x2_t dst = vld2q_f32(acc + 2 * f);
+                dst.val[0] = vfmaq_f32(dst.val[0], x, vg0);
+                dst.val[1] = vfmaq_f32(dst.val[1], x, vg1);
+                vst2q_f32(acc + 2 * f, dst);
+            }
+            for (; f < frames; f++) {
+                float x = in[f];
+                acc[2 * f] += g0 * x;
+                acc[2 * f + 1] += g1 * x;
+            }
+        } else if (sc == 2 && dc_n == 2) {
+            float m00 = m[0], m01 = m[1], m10 = m[2], m11 = m[3];
+            int f = f_start;
+            for (; f + 4 <= frames; f += 4) {
+                float32x4x2_t src = vld2q_f32(in + 2 * f);
+                float32x4x2_t dst = vld2q_f32(acc + 2 * f);
+                dst.val[0] = vfmaq_n_f32(dst.val[0], src.val[0], m00);
+                dst.val[0] = vfmaq_n_f32(dst.val[0], src.val[1], m01);
+                dst.val[1] = vfmaq_n_f32(dst.val[1], src.val[0], m10);
+                dst.val[1] = vfmaq_n_f32(dst.val[1], src.val[1], m11);
+                vst2q_f32(acc + 2 * f, dst);
+            }
+            for (; f < frames; f++) {
+                float x0 = in[2 * f], x1 = in[2 * f + 1];
+                acc[2 * f] += m00 * x0 + m01 * x1;
+                acc[2 * f + 1] += m10 * x0 + m11 * x1;
+            }
+        } else if (sc == 6 && dc_n == 6) {
+            int diag = 1;
+            for (int r = 0; r < 6 && diag; r++)
+                for (int c = 0; c < 6; c++)
+                    if (r != c && m[r * 6 + c] != 0.0f) { diag = 0; break; }
+            if (diag) {
+                float d_arr[6] = {m[0], m[7], m[14], m[21], m[28], m[35]};
+                float32x4_t d03 = vld1q_f32(d_arr);
+                float32x2_t d45 = vld1_f32(d_arr + 4);
+                for (int f = f_start; f < frames; f++) {
+                    const float *s = in + (size_t)f * 6;
+                    float *a = acc + (size_t)f * 6;
+                    vst1q_f32(a, vfmaq_f32(vld1q_f32(a), vld1q_f32(s), d03));
+                    vst1_f32(a + 4, vfma_f32(vld1_f32(a + 4), vld1_f32(s + 4), d45));
+                }
+            } else {
+                for (int f = f_start; f < frames; f++)
+                    for (int dc = 0; dc < dc_n; dc++) {
+                        float sum = 0;
+                        for (int s = 0; s < sc; s++) sum += m[dc * sc + s] * in[f * sc + s];
+                        acc[f * dc_n + dc] += sum;
+                    }
+            }
+        } else
+#endif
         if (sc == 1 && dc_n == 2) {
             float g0 = m[0], g1 = m[1];
             for (int f = f_start; f < frames; f++) {
@@ -827,19 +917,45 @@ static void engine_pass(CPU *c, int frames, float *out) {
     }
     if (g_master && g_master->acc && g_master->acc_dirty) {
         Voice *m = g_master;
-        for (int f = 0; f < frames; f++) {
-            float l = 0, r = 0;
-            for (int ch = 0; ch < m->in_ch; ch++) {
-                float s = m->acc[f * m->in_ch + ch] * m->volume * m->chvol[ch];
-                if (!isfinite(s)) continue;
-                if (m->in_ch == 1) l = r = s;
-                else if (ch == 0) l += s;
-                else if (ch == 1) r += s;
-                else if (ch == 2) { l += 0.70710678f * s; r += 0.70710678f * s; }
-                else if (ch >= 4) { if (ch % 2 == 0) l += 0.70710678f * s; else r += 0.70710678f * s; }
+        if (m->in_ch == 6) {
+            /* Fast branchless 5.1 -> stereo downmix (Skyrim's native 6-ch mastering voice) */
+            const float g0 = m->volume * m->chvol[0];
+            const float g1 = m->volume * m->chvol[1];
+            const float g2 = m->volume * m->chvol[2] * 0.70710678f;
+            const float g4 = m->volume * m->chvol[4] * 0.70710678f;
+            const float g5 = m->volume * m->chvol[5] * 0.70710678f;
+            const float *acc = m->acc;
+            for (int f = 0; f < frames; f++) {
+                const float *p = acc + (size_t)f * 6;
+                float c_s = p[2] * g2;
+                float l = p[0] * g0 + c_s + p[4] * g4;
+                float r = p[1] * g1 + c_s + p[5] * g5;
+                out[2 * f] = soft_limit(l);
+                out[2 * f + 1] = soft_limit(r);
             }
-            out[2 * f] = soft_limit(l);
-            out[2 * f + 1] = soft_limit(r);
+        } else if (m->in_ch == 2) {
+            const float g0 = m->volume * m->chvol[0];
+            const float g1 = m->volume * m->chvol[1];
+            const float *acc = m->acc;
+            for (int f = 0; f < frames; f++) {
+                out[2 * f] = soft_limit(acc[2 * f] * g0);
+                out[2 * f + 1] = soft_limit(acc[2 * f + 1] * g1);
+            }
+        } else {
+            for (int f = 0; f < frames; f++) {
+                float l = 0, r = 0;
+                for (int ch = 0; ch < m->in_ch; ch++) {
+                    float s = m->acc[f * m->in_ch + ch] * m->volume * m->chvol[ch];
+                    if (!isfinite(s)) continue;
+                    if (m->in_ch == 1) l = r = s;
+                    else if (ch == 0) l += s;
+                    else if (ch == 1) r += s;
+                    else if (ch == 2) { l += 0.70710678f * s; r += 0.70710678f * s; }
+                    else if (ch >= 4) { if (ch % 2 == 0) l += 0.70710678f * s; else r += 0.70710678f * s; }
+                }
+                out[2 * f] = soft_limit(l);
+                out[2 * f + 1] = soft_limit(r);
+            }
         }
     } else memset(out, 0, sizeof(float) * 2 * (size_t)frames);
     int nev = g_nev;
@@ -898,6 +1014,213 @@ static uint64_t now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
 }
 
+/* ---------------- Direct Android AAudio real-time callback backend ----------------
+ * Bypasses SDL2's audio thread, mixer_lock, and SDL_DataQueue completely on Android:
+ * engine_main pushes mixed stereo float32 frames into a lock-free SPSC ring buffer,
+ * and Android's AudioFlinger RT callback drains it with zero locks and zero copies. */
+#ifdef __ANDROID__
+#define AA_RING_FRAMES 8192u  /* ~170 ms capacity at 48 kHz; must be power of two */
+#define AA_RING_MASK   (AA_RING_FRAMES - 1u)
+
+typedef struct {
+    void *lib;
+    aaudio_result_t (*createStreamBuilder)(AAudioStreamBuilder **);
+    void (*setDirection)(AAudioStreamBuilder *, aaudio_direction_t);
+    void (*setSampleRate)(AAudioStreamBuilder *, int32_t);
+    void (*setChannelCount)(AAudioStreamBuilder *, int32_t);
+    void (*setFormat)(AAudioStreamBuilder *, aaudio_format_t);
+    void (*setSharingMode)(AAudioStreamBuilder *, aaudio_sharing_mode_t);
+    void (*setPerformanceMode)(AAudioStreamBuilder *, aaudio_performance_mode_t);
+    void (*setDataCallback)(AAudioStreamBuilder *, AAudioStream_dataCallback, void *);
+    void (*setErrorCallback)(AAudioStreamBuilder *, AAudioStream_errorCallback, void *);
+    aaudio_result_t (*openStream)(AAudioStreamBuilder *, AAudioStream **);
+    aaudio_result_t (*deleteBuilder)(AAudioStreamBuilder *);
+    aaudio_result_t (*requestStart)(AAudioStream *);
+    aaudio_result_t (*requestPause)(AAudioStream *);
+    aaudio_result_t (*requestStop)(AAudioStream *);
+    aaudio_result_t (*close)(AAudioStream *);
+    int32_t (*getSampleRate)(AAudioStream *);
+    int32_t (*getFramesPerBurst)(AAudioStream *);
+    int32_t (*getBufferCapacityInFrames)(AAudioStream *);
+    int32_t (*getBufferSizeInFrames)(AAudioStream *);
+    aaudio_result_t (*setBufferSizeInFrames)(AAudioStream *, int32_t);
+    int32_t (*getXRunCount)(AAudioStream *);
+    AAudioStream *stream;
+    int active;
+    volatile int reopen;
+    volatile int suspended;
+    uint32_t rd __attribute__((aligned(64)));
+    uint32_t wr __attribute__((aligned(64)));
+    float ring[AA_RING_FRAMES * 2] __attribute__((aligned(64)));
+    float last_l, last_r;
+    int cb_primed;
+    uint32_t cb_underruns;
+} AAudioDirect;
+
+static AAudioDirect g_aa;
+static pthread_mutex_t g_aa_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t aa_ring_avail(void) {
+    uint32_t w = __atomic_load_n(&g_aa.wr, __ATOMIC_ACQUIRE);
+    uint32_t r = __atomic_load_n(&g_aa.rd, __ATOMIC_RELAXED);
+    return w - r;
+}
+
+static void aa_ring_push(const float *src, uint32_t frames) {
+    uint32_t w = __atomic_load_n(&g_aa.wr, __ATOMIC_RELAXED);
+    uint32_t r = __atomic_load_n(&g_aa.rd, __ATOMIC_ACQUIRE);
+    uint32_t free_f = AA_RING_FRAMES - (w - r);
+    if (frames > free_f) frames = free_f;
+    uint32_t idx = w & AA_RING_MASK;
+    uint32_t first = AA_RING_FRAMES - idx;
+    if (first > frames) first = frames;
+    memcpy(g_aa.ring + (size_t)idx * 2, src, sizeof(float) * 2 * (size_t)first);
+    if (frames > first)
+        memcpy(g_aa.ring, src + (size_t)first * 2, sizeof(float) * 2 * (size_t)(frames - first));
+    __atomic_store_n(&g_aa.wr, w + frames, __ATOMIC_RELEASE);
+}
+
+static aaudio_data_callback_result_t aa_data_cb(AAudioStream *stream, void *ud, void *audioData, int32_t numFrames) {
+    (void)stream; (void)ud;
+    float *dst = (float *)audioData;
+    uint32_t want = (uint32_t)numFrames;
+    uint32_t r = __atomic_load_n(&g_aa.rd, __ATOMIC_RELAXED);
+    uint32_t w = __atomic_load_n(&g_aa.wr, __ATOMIC_ACQUIRE);
+    uint32_t avail = w - r;
+    uint32_t take = avail < want ? avail : want;
+    if (take > 0) {
+        uint32_t idx = r & AA_RING_MASK;
+        uint32_t first = AA_RING_FRAMES - idx;
+        if (first > take) first = take;
+        memcpy(dst, g_aa.ring + (size_t)idx * 2, sizeof(float) * 2 * (size_t)first);
+        if (take > first)
+            memcpy(dst + (size_t)first * 2, g_aa.ring, sizeof(float) * 2 * (size_t)(take - first));
+        __atomic_store_n(&g_aa.rd, r + take, __ATOMIC_RELEASE);
+        g_aa.last_l = dst[(size_t)(take - 1) * 2];
+        g_aa.last_r = dst[(size_t)(take - 1) * 2 + 1];
+        g_aa.cb_primed = 1;
+    }
+    if (take < want) {
+        if (g_aa.cb_primed && g_running && !g_aa.suspended)
+            __atomic_fetch_add(&g_aa.cb_underruns, 1u, __ATOMIC_RELAXED);
+        uint32_t rem = want - take;
+        uint32_t ramp = rem < 32u ? rem : 32u;
+        float inv = 1.0f / (float)ramp;
+        for (uint32_t i = 0; i < ramp; i++) {
+            float k = 1.0f - (float)(i + 1u) * inv;
+            dst[(size_t)(take + i) * 2] = g_aa.last_l * k;
+            dst[(size_t)(take + i) * 2 + 1] = g_aa.last_r * k;
+        }
+        g_aa.last_l = g_aa.last_r = 0.0f;
+        if (rem > ramp)
+            memset(dst + (size_t)(take + ramp) * 2, 0, sizeof(float) * 2 * (size_t)(rem - ramp));
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void aa_error_cb(AAudioStream *stream, void *ud, aaudio_result_t err) {
+    (void)stream; (void)ud;
+    LOG("xaudio2: AAudio error callback (%d), scheduling reopen", (int)err);
+    __atomic_store_n(&g_aa.reopen, 1, __ATOMIC_RELEASE);
+}
+
+static int aa_load_symbols(void) {
+    if (g_aa.lib) return 1;
+    void *h = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 0;
+#define LOAD_AA(field, sym) do { g_aa.field = dlsym(h, sym); if (!g_aa.field) { dlclose(h); return 0; } } while (0)
+    LOAD_AA(createStreamBuilder, "AAudio_createStreamBuilder");
+    LOAD_AA(setDirection, "AAudioStreamBuilder_setDirection");
+    LOAD_AA(setSampleRate, "AAudioStreamBuilder_setSampleRate");
+    LOAD_AA(setChannelCount, "AAudioStreamBuilder_setChannelCount");
+    LOAD_AA(setFormat, "AAudioStreamBuilder_setFormat");
+    LOAD_AA(setSharingMode, "AAudioStreamBuilder_setSharingMode");
+    LOAD_AA(setPerformanceMode, "AAudioStreamBuilder_setPerformanceMode");
+    LOAD_AA(setDataCallback, "AAudioStreamBuilder_setDataCallback");
+    LOAD_AA(setErrorCallback, "AAudioStreamBuilder_setErrorCallback");
+    LOAD_AA(openStream, "AAudioStreamBuilder_openStream");
+    LOAD_AA(deleteBuilder, "AAudioStreamBuilder_delete");
+    LOAD_AA(requestStart, "AAudioStream_requestStart");
+    LOAD_AA(requestPause, "AAudioStream_requestPause");
+    LOAD_AA(requestStop, "AAudioStream_requestStop");
+    LOAD_AA(close, "AAudioStream_close");
+    LOAD_AA(getSampleRate, "AAudioStream_getSampleRate");
+    LOAD_AA(getFramesPerBurst, "AAudioStream_getFramesPerBurst");
+    LOAD_AA(getBufferCapacityInFrames, "AAudioStream_getBufferCapacityInFrames");
+    LOAD_AA(getBufferSizeInFrames, "AAudioStream_getBufferSizeInFrames");
+    LOAD_AA(setBufferSizeInFrames, "AAudioStream_setBufferSizeInFrames");
+    LOAD_AA(getXRunCount, "AAudioStream_getXRunCount");
+#undef LOAD_AA
+    g_aa.lib = h;
+    return 1;
+}
+
+static int aa_open_stream_locked(void) {
+    if (!aa_load_symbols()) return 0;
+    if (g_aa.stream) {
+        g_aa.requestStop(g_aa.stream);
+        g_aa.close(g_aa.stream);
+        g_aa.stream = NULL;
+    }
+    AAudioStreamBuilder *b = NULL;
+    if (g_aa.createStreamBuilder(&b) != AAUDIO_OK || !b) return 0;
+    g_aa.setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+    g_aa.setSampleRate(b, g_rate);
+    g_aa.setChannelCount(b, 2);
+    g_aa.setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+    g_aa.setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    g_aa.setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    g_aa.setDataCallback(b, aa_data_cb, NULL);
+    g_aa.setErrorCallback(b, aa_error_cb, NULL);
+    AAudioStream *s = NULL;
+    aaudio_result_t r = g_aa.openStream(b, &s);
+    g_aa.deleteBuilder(b);
+    if (r != AAUDIO_OK || !s) return 0;
+    int32_t actual_rate = g_aa.getSampleRate(s);
+    if (actual_rate > 0) g_rate = actual_rate;
+    int32_t burst = g_aa.getFramesPerBurst(s);
+    int32_t cap = g_aa.getBufferCapacityInFrames(s);
+    int32_t cur = g_aa.getBufferSizeInFrames(s);
+    if (burst > 0 && cap > 0) {
+        /* 3 bursts gives ~12 ms hardware jitter margin at 48 kHz with zero underruns */
+        int32_t want_buf = burst * 3;
+        if (want_buf > cap) want_buf = cap;
+        if (cur <= 0 || want_buf > cur) g_aa.setBufferSizeInFrames(s, want_buf);
+    }
+    g_aa.stream = s;
+    g_aa.active = 1;
+    g_aa.cb_primed = 0;
+    __atomic_store_n(&g_aa.reopen, 0, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_aa.suspended, __ATOMIC_ACQUIRE)) {
+        if (g_aa.requestStart(s) != AAUDIO_OK) {
+            g_aa.close(s);
+            g_aa.stream = NULL;
+            g_aa.active = 0;
+            return 0;
+        }
+    }
+    LOG("xaudio2: direct AAudio callback opened %d Hz 2 ch f32 (burst=%d buf=%d cap=%d)",
+        g_rate, burst, g_aa.getBufferSizeInFrames(s), cap);
+    return 1;
+}
+
+void xaudio2_set_suspended(int suspended) {
+    pthread_mutex_lock(&g_aa_lock);
+    __atomic_store_n(&g_aa.suspended, suspended ? 1 : 0, __ATOMIC_RELEASE);
+    if (g_aa.active && g_aa.stream) {
+        if (suspended) {
+            g_aa.requestPause(g_aa.stream);
+        } else {
+            if (g_aa.requestStart(g_aa.stream) != AAUDIO_OK)
+                __atomic_store_n(&g_aa.reopen, 1, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&g_aa_lock);
+}
+#else
+void xaudio2_set_suspended(int suspended) { (void)suspended; }
+#endif
+
 static void *engine_main(void *arg) {
     (void)arg;
     CPU *c = rt_new_cpu();
@@ -906,11 +1229,41 @@ static void *engine_main(void *arg) {
     int frames = g_rate * PASS_FRAMES_MS / 1000;
     float *out = malloc(sizeof(float) * 2 * (size_t)frames);
     uint64_t next = now_us();
-    /* Keep ~80 ms queued (8 passes) so BSA/mod reads or xWMA decode bursts never underrun SDL. */
+    /* SDL fallback keeps ~80 ms; direct AAudio ring keeps ~50 ms (5 passes = 2400 frames). */
     const Uint32 hi_water = (Uint32)(8 * frames * 2 * sizeof(float));
+    const uint32_t aa_hi_water = (uint32_t)(5 * frames);
     int primed_queue = 0;
     unsigned underruns = 0;
     for (;;) {
+#ifdef __ANDROID__
+        if (g_aa.active) {
+            if (__atomic_load_n(&g_aa.reopen, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_lock(&g_aa_lock);
+                if (g_aa.reopen) aa_open_stream_locked();
+                pthread_mutex_unlock(&g_aa_lock);
+            }
+            if (__atomic_load_n(&g_aa.suspended, __ATOMIC_ACQUIRE) || !g_running) {
+                usleep(PASS_FRAMES_MS * 1000);
+                continue;
+            }
+            while (aa_ring_avail() > aa_hi_water) {
+                if (__atomic_load_n(&g_aa.suspended, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&g_aa.reopen, __ATOMIC_ACQUIRE)) break;
+                usleep(2000);
+            }
+            if (__atomic_load_n(&g_aa.suspended, __ATOMIC_ACQUIRE)) continue;
+            uint32_t cbu = __atomic_load_n(&g_aa.cb_underruns, __ATOMIC_RELAXED);
+            if (cbu > underruns) {
+                underruns = cbu;
+                if (underruns <= 5 || underruns % 50 == 0)
+                    LOG("xaudio2: AAudio callback underrun #%u (xruns=%d)",
+                        underruns, g_aa.stream ? g_aa.getXRunCount(g_aa.stream) : -1);
+            }
+            engine_pass(c, frames, out);
+            aa_ring_push(out, (uint32_t)frames);
+            continue;
+        }
+#endif
         if (g_dev) {
             Uint32 qsz = SDL_GetQueuedAudioSize(g_dev);
             if (primed_queue && qsz == 0 && g_running) {
@@ -937,22 +1290,30 @@ static void *engine_main(void *arg) {
 static void engine_start_thread(void) {
     if (g_thread_started) return;
     g_thread_started = 1;
-    if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
-    SDL_AudioSpec want = {0}, have;
-    want.freq = g_rate;
-    want.format = AUDIO_F32SYS;
-    want.channels = 2;
-    want.samples = 512;
-    { extern void rt_pin_audio_thread(void); rt_pin_audio_thread(); }
-    g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
-    rt_host_affinity_end();
-    if (g_dev && have.freq > 0) g_rate = have.freq;
-    if (!g_dev) LOG("xaudio2: SDL_OpenAudioDevice failed: %s (mixing silently)", SDL_GetError());
-    else {
-        const char *drv = SDL_GetCurrentAudioDriver();
-        LOG("xaudio2: SDL audio opened driver=%s %d Hz %d ch fmt=%#x samples=%u",
-            drv ? drv : "?", have.freq, have.channels, have.format, have.samples);
-        SDL_PauseAudioDevice(g_dev, 0);
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_aa_lock);
+    int aa_ok = aa_open_stream_locked();
+    pthread_mutex_unlock(&g_aa_lock);
+    if (!aa_ok)
+#endif
+    {
+        if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
+        SDL_AudioSpec want = {0}, have;
+        want.freq = g_rate;
+        want.format = AUDIO_F32SYS;
+        want.channels = 2;
+        want.samples = 512;
+        { extern void rt_pin_audio_thread(void); rt_pin_audio_thread(); }
+        g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+        rt_host_affinity_end();
+        if (g_dev && have.freq > 0) g_rate = have.freq;
+        if (!g_dev) LOG("xaudio2: SDL_OpenAudioDevice failed: %s (mixing silently)", SDL_GetError());
+        else {
+            const char *drv = SDL_GetCurrentAudioDriver();
+            LOG("xaudio2: SDL audio opened driver=%s %d Hz %d ch fmt=%#x samples=%u",
+                drv ? drv : "?", have.freq, have.channels, have.format, have.samples);
+            SDL_PauseAudioDevice(g_dev, 0);
+        }
     }
     pthread_t t;
     pthread_create(&t, NULL, engine_main, NULL);

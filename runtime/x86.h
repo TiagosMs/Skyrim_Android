@@ -132,7 +132,62 @@ static inline T rcr##N(T a, uint32_t n, Flags *f) {                             
     n = (n & 31) % (N + 1);                                                       \
     while (n--) { uint32_t c = a & 1;                                             \
                   a = (T)((a >> 1) | ((T)f->cf << (N - 1))); f->cf = c; }         \
-    f->of = ((a >> (N - 1)) ^ (a >> (N - 2))) & 1; return a; }
+    f->of = ((a >> (N - 1)) ^ (a >> (N - 2))) & 1; return a; }                    \
+/* No-parity (_np) and no-flag (_nf) fast helpers emitted by dead-flag analysis */ \
+static inline T add##N##_np(T a, T b, Flags *f) {                                 \
+    T r = (T)(a + b);                                                             \
+    f->cf = r < a; f->zf = r == 0; f->sf = (ST)r < 0;                             \
+    f->of = ((~(a ^ b) & (a ^ r)) >> (N - 1)) & 1; return r; }                    \
+static inline T adc##N##_np(T a, T b, Flags *f) {                                 \
+    T c = (T)f->cf; T r = (T)(a + b + c);                                         \
+    f->cf = c ? (r <= a) : (r < a); f->zf = r == 0; f->sf = (ST)r < 0;            \
+    f->of = ((~(a ^ b) & (a ^ r)) >> (N - 1)) & 1; return r; }                    \
+static inline T sub##N##_np(T a, T b, Flags *f) {                                 \
+    T r = (T)(a - b);                                                             \
+    f->cf = a < b; f->zf = r == 0; f->sf = (ST)r < 0;                             \
+    f->of = (((a ^ b) & (a ^ r)) >> (N - 1)) & 1; return r; }                     \
+static inline T sbb##N##_np(T a, T b, Flags *f) {                                 \
+    T c = (T)f->cf; T r = (T)(a - b - c);                                         \
+    f->cf = c ? (a <= b) : (a < b); f->zf = r == 0; f->sf = (ST)r < 0;            \
+    f->of = (((a ^ b) & (a ^ r)) >> (N - 1)) & 1; return r; }                     \
+static inline T logic##N##_np(T r, Flags *f) {                                    \
+    f->cf = 0; f->of = 0; f->zf = r == 0; f->sf = (ST)r < 0; return r; }          \
+static inline T inc##N##_np(T a, Flags *f) {                                      \
+    T r = (T)(a + 1); f->zf = r == 0; f->sf = (ST)r < 0;                          \
+    f->of = r == (T)((T)1 << (N - 1)); return r; }                                \
+static inline T dec##N##_np(T a, Flags *f) {                                      \
+    T r = (T)(a - 1); f->zf = r == 0; f->sf = (ST)r < 0;                          \
+    f->of = a == (T)((T)1 << (N - 1)); return r; }                                \
+static inline T neg##N##_np(T a, Flags *f) {                                      \
+    T r = (T)(0 - a); f->cf = a != 0; f->zf = r == 0; f->sf = (ST)r < 0;          \
+    f->of = a == (T)((T)1 << (N - 1)); return r; }                                \
+static inline T shl##N##_np(T a, uint32_t n, Flags *f) {                          \
+    n &= 31; if (!n) return a;                                                    \
+    T r = n >= N ? 0 : (T)(a << n);                                               \
+    f->cf = n <= N ? (a >> (N - n)) & 1 : 0; f->zf = r == 0; f->sf = (ST)r < 0;   \
+    f->of = ((r >> (N - 1)) & 1) ^ f->cf; return r; }                             \
+static inline T shr##N##_np(T a, uint32_t n, Flags *f) {                          \
+    n &= 31; if (!n) return a;                                                    \
+    T r = n >= N ? 0 : (T)(a >> n);                                               \
+    f->cf = n <= N ? (a >> (n - 1)) & 1 : 0; f->zf = r == 0; f->sf = (ST)r < 0;   \
+    f->of = (a >> (N - 1)) & 1; return r; }                                       \
+static inline T sar##N##_np(T a, uint32_t n, Flags *f) {                          \
+    n &= 31; if (!n) return a;                                                    \
+    uint32_t m = n >= N ? N - 1 : n;                                              \
+    T r = (T)((ST)a >> m);                                                        \
+    f->cf = ((ST)a >> (m - 1)) & 1; if (n >= N) f->cf = (a >> (N - 1)) & 1;       \
+    f->zf = r == 0; f->sf = (ST)r < 0; f->of = 0; return r; }                     \
+static inline T shl##N##_nf(T a, uint32_t n) {                                    \
+    n &= 31; return n >= N ? 0 : (T)(a << n); }                                   \
+static inline T shr##N##_nf(T a, uint32_t n) {                                    \
+    n &= 31; return n >= N ? 0 : (T)(a >> n); }                                   \
+static inline T sar##N##_nf(T a, uint32_t n) {                                    \
+    n &= 31; if (!n) return a;                                                    \
+    uint32_t m = n >= N ? N - 1 : n; return (T)((ST)a >> m); }                    \
+static inline T rol##N##_nf(T a, uint32_t n) {                                    \
+    n = (n & 31) % N; return n ? (T)((a << n) | (a >> (N - n))) : a; }            \
+static inline T ror##N##_nf(T a, uint32_t n) {                                    \
+    n = (n & 31) % N; return n ? (T)((a >> n) | (a << (N - n))) : a; }
 
 DEFOPS(8, uint8_t, int8_t)
 DEFOPS(16, uint16_t, int16_t)
@@ -149,6 +204,12 @@ static inline uint32_t shrd32(uint32_t a, uint32_t b, uint32_t n, Flags *f) {
     uint32_t r = (a >> n) | (b << (32 - n));
     f->cf = (a >> (n - 1)) & 1; f->zf = r == 0; f->sf = (int32_t)r < 0; f->pf = par8(r);
     f->of = ((r ^ a) >> 31) & 1; return r;
+}
+static inline uint32_t shld32_nf(uint32_t a, uint32_t b, uint32_t n) {
+    n &= 31; return n ? ((a << n) | (b >> (32 - n))) : a;
+}
+static inline uint32_t shrd32_nf(uint32_t a, uint32_t b, uint32_t n) {
+    n &= 31; return n ? ((a >> n) | (b << (32 - n))) : a;
 }
 
 /* ---- x87 ---- */

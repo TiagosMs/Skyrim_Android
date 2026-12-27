@@ -2,6 +2,9 @@
  * INI files (Get/WritePrivateProfile*), file times, misc kernel32/user32. */
 #define _GNU_SOURCE
 #include "rt.h"
+#ifdef GAME_SKYRIM
+#include "skyrim_build_defaults.h"
+#endif
 #include <ctype.h>
 #include <string.h>
 #include <strings.h>
@@ -14,6 +17,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 /* ===================== INI files =====================
  * Parsed files are cached by host path and reloaded when their mtime or size
@@ -601,3 +605,223 @@ void skyrim_shims_init(void) {
     M32(p) = 0;
     rt_register_data("msvcrt.dll", "_adjust_fdiv", p);
 }
+
+/* ===================== Native ARM64 HLE overrides (TESV.exe 1.9.32.0.8) =====================
+ * Intercepts hot statically-linked zlib 1.2.3 (BSA & savegame decompression/compression)
+ * and static MSVC CRT memset/memcpy/memmove directly via HOST_OVERRIDES_SKYRIM in lift.py. */
+#if defined(GAME_SKYRIM) && (SKYRIM_BUILD_PE_TIMESTAMP == 0x51437CE5u)
+#define ZSLOT_MAGIC 0x5A4C0000u
+#define ZSLOT_MAX   512
+typedef struct {
+    int used;
+    int is_deflate;
+    z_stream zs;
+} HostZSlot;
+static HostZSlot g_zslots[ZSLOT_MAX];
+static pthread_mutex_t g_zlock = PTHREAD_MUTEX_INITIALIZER;
+
+static int zslot_alloc(int is_deflate) {
+    pthread_mutex_lock(&g_zlock);
+    for (int i = 1; i < ZSLOT_MAX; i++) {
+        if (!g_zslots[i].used) {
+            memset(&g_zslots[i], 0, sizeof g_zslots[i]);
+            g_zslots[i].used = 1;
+            g_zslots[i].is_deflate = is_deflate;
+            pthread_mutex_unlock(&g_zlock);
+            return i;
+        }
+    }
+    pthread_mutex_unlock(&g_zlock);
+    return -1;
+}
+
+static HostZSlot *zslot_get(uint32_t strm, int expect_deflate) {
+    if (!strm) return NULL;
+    uint32_t tag = M32(strm + 0x1Cu);
+    if ((tag & 0xFFFF0000u) != ZSLOT_MAGIC) return NULL;
+    uint32_t idx = tag & 0xFFFFu;
+    if (idx == 0 || idx >= ZSLOT_MAX) return NULL;
+    HostZSlot *s = &g_zslots[idx];
+    if (!s->used || s->is_deflate != expect_deflate) return NULL;
+    return s;
+}
+
+static uint32_t hle_inflate_init2(uint32_t strm, int wbits, uint32_t ver_ptr, int stream_size) {
+    if (!ver_ptr || M8(ver_ptr) != '1' || stream_size != 56) return (uint32_t)Z_VERSION_ERROR;
+    if (!strm) return (uint32_t)Z_STREAM_ERROR;
+    int idx = zslot_alloc(0);
+    if (idx < 0) return (uint32_t)Z_MEM_ERROR;
+    HostZSlot *s = &g_zslots[idx];
+    int rc = inflateInit2(&s->zs, wbits);
+    if (rc != Z_OK) {
+        pthread_mutex_lock(&g_zlock);
+        s->used = 0;
+        pthread_mutex_unlock(&g_zlock);
+        return (uint32_t)rc;
+    }
+    M32(strm + 0x08u) = 0;
+    M32(strm + 0x14u) = 0;
+    M32(strm + 0x18u) = 0;
+    M32(strm + 0x1Cu) = ZSLOT_MAGIC | (uint32_t)idx;
+    M32(strm + 0x2Cu) = 0;
+    M32(strm + 0x30u) = 1;
+    return (uint32_t)Z_OK;
+}
+
+static uint32_t hle_deflate_init2(uint32_t strm, int level, int method, int wbits, int mem_level,
+                                  int strategy, uint32_t ver_ptr, int stream_size) {
+    if (!ver_ptr || M8(ver_ptr) != '1' || stream_size != 56) return (uint32_t)Z_VERSION_ERROR;
+    if (!strm) return (uint32_t)Z_STREAM_ERROR;
+    int idx = zslot_alloc(1);
+    if (idx < 0) return (uint32_t)Z_MEM_ERROR;
+    HostZSlot *s = &g_zslots[idx];
+    int rc = deflateInit2(&s->zs, level, method, wbits, mem_level, strategy);
+    if (rc != Z_OK) {
+        pthread_mutex_lock(&g_zlock);
+        s->used = 0;
+        pthread_mutex_unlock(&g_zlock);
+        return (uint32_t)rc;
+    }
+    M32(strm + 0x08u) = 0;
+    M32(strm + 0x14u) = 0;
+    M32(strm + 0x18u) = 0;
+    M32(strm + 0x1Cu) = ZSLOT_MAGIC | (uint32_t)idx;
+    M32(strm + 0x2Cu) = 0;
+    M32(strm + 0x30u) = 1;
+    return (uint32_t)Z_OK;
+}
+
+/* inflateReset(z_stream *strm) */
+void f_91A580(CPU *c) {
+    uint32_t strm = ARG(0);
+    HostZSlot *s = zslot_get(strm, 0);
+    if (!s) RETC((uint32_t)Z_STREAM_ERROR);
+    int rc = inflateReset(&s->zs);
+    if (rc == Z_OK) {
+        M32(strm + 0x08u) = 0;
+        M32(strm + 0x14u) = 0;
+        M32(strm + 0x18u) = 0;
+        M32(strm + 0x30u) = 1;
+    }
+    RETC((uint32_t)rc);
+}
+
+/* inflateInit2_(z_stream *strm, int windowBits, const char *version, int stream_size) */
+void f_91A5E0(CPU *c) {
+    RETC(hle_inflate_init2(ARG(0), (int)ARG(1), ARG(2), (int)ARG(3)));
+}
+
+/* inflateInit_(z_stream *strm, const char *version, int stream_size) */
+void f_91A6B0(CPU *c) {
+    RETC(hle_inflate_init2(ARG(0), MAX_WBITS, ARG(1), (int)ARG(2)));
+}
+
+/* inflate(z_stream *strm, int flush) */
+void f_91A7C0(CPU *c) {
+    uint32_t strm = ARG(0);
+    int flush = (int)ARG(1);
+    HostZSlot *s = zslot_get(strm, 0);
+    if (!s) RETC((uint32_t)Z_STREAM_ERROR);
+    uint32_t g_in = M32(strm + 0x00u), a_in = M32(strm + 0x04u);
+    uint32_t g_out = M32(strm + 0x0Cu), a_out = M32(strm + 0x10u);
+    s->zs.next_in = (g_in && a_in) ? (Bytef *)(MEM + g_in) : Z_NULL;
+    s->zs.avail_in = a_in;
+    s->zs.next_out = (g_out && a_out) ? (Bytef *)(MEM + g_out) : Z_NULL;
+    s->zs.avail_out = a_out;
+    int rc = inflate(&s->zs, flush);
+    uint32_t used_in = a_in - s->zs.avail_in;
+    uint32_t used_out = a_out - s->zs.avail_out;
+    if (g_in) M32(strm + 0x00u) = g_in + used_in;
+    M32(strm + 0x04u) = s->zs.avail_in;
+    M32(strm + 0x08u) = (uint32_t)s->zs.total_in;
+    if (g_out) M32(strm + 0x0Cu) = g_out + used_out;
+    M32(strm + 0x10u) = s->zs.avail_out;
+    M32(strm + 0x14u) = (uint32_t)s->zs.total_out;
+    M32(strm + 0x2Cu) = (uint32_t)s->zs.data_type;
+    M32(strm + 0x30u) = (uint32_t)s->zs.adler;
+    RETC((uint32_t)rc);
+}
+
+/* inflateEnd(z_stream *strm) */
+void f_91BDC0(CPU *c) {
+    uint32_t strm = ARG(0);
+    HostZSlot *s = zslot_get(strm, 0);
+    if (!s) RETC((uint32_t)Z_STREAM_ERROR);
+    int rc = inflateEnd(&s->zs);
+    M32(strm + 0x1Cu) = 0;
+    pthread_mutex_lock(&g_zlock);
+    s->used = 0;
+    pthread_mutex_unlock(&g_zlock);
+    RETC((uint32_t)rc);
+}
+
+/* deflateInit2_(strm, level, method, wbits, memLevel, strategy, version, stream_size) */
+void f_91D5F0(CPU *c) {
+    RETC(hle_deflate_init2(ARG(0), (int)ARG(1), (int)ARG(2), (int)ARG(3),
+                           (int)ARG(4), (int)ARG(5), ARG(6), (int)ARG(7)));
+}
+
+/* deflateInit_(strm, level, version, stream_size) */
+void f_91D810(CPU *c) {
+    RETC(hle_deflate_init2(ARG(0), (int)ARG(1), Z_DEFLATED, MAX_WBITS, 8,
+                           Z_DEFAULT_STRATEGY, ARG(2), (int)ARG(3)));
+}
+
+/* deflate(z_stream *strm, int flush) */
+void f_91BE90(CPU *c) {
+    uint32_t strm = ARG(0);
+    int flush = (int)ARG(1);
+    HostZSlot *s = zslot_get(strm, 1);
+    if (!s) RETC((uint32_t)Z_STREAM_ERROR);
+    uint32_t g_in = M32(strm + 0x00u), a_in = M32(strm + 0x04u);
+    uint32_t g_out = M32(strm + 0x0Cu), a_out = M32(strm + 0x10u);
+    s->zs.next_in = (g_in && a_in) ? (Bytef *)(MEM + g_in) : Z_NULL;
+    s->zs.avail_in = a_in;
+    s->zs.next_out = (g_out && a_out) ? (Bytef *)(MEM + g_out) : Z_NULL;
+    s->zs.avail_out = a_out;
+    int rc = deflate(&s->zs, flush);
+    uint32_t used_in = a_in - s->zs.avail_in;
+    uint32_t used_out = a_out - s->zs.avail_out;
+    if (g_in) M32(strm + 0x00u) = g_in + used_in;
+    M32(strm + 0x04u) = s->zs.avail_in;
+    M32(strm + 0x08u) = (uint32_t)s->zs.total_in;
+    if (g_out) M32(strm + 0x0Cu) = g_out + used_out;
+    M32(strm + 0x10u) = s->zs.avail_out;
+    M32(strm + 0x14u) = (uint32_t)s->zs.total_out;
+    M32(strm + 0x2Cu) = (uint32_t)s->zs.data_type;
+    M32(strm + 0x30u) = (uint32_t)s->zs.adler;
+    RETC((uint32_t)rc);
+}
+
+/* deflateEnd(z_stream *strm) */
+void f_91C670(CPU *c) {
+    uint32_t strm = ARG(0);
+    HostZSlot *s = zslot_get(strm, 1);
+    if (!s) RETC((uint32_t)Z_STREAM_ERROR);
+    int rc = deflateEnd(&s->zs);
+    M32(strm + 0x1Cu) = 0;
+    pthread_mutex_lock(&g_zlock);
+    s->used = 0;
+    pthread_mutex_unlock(&g_zlock);
+    RETC((uint32_t)rc);
+}
+
+/* Static MSVC CRT memset / memcpy / memmove (1,260+ direct call sites in TESV.exe) */
+void f_F52240(CPU *c) {
+    uint32_t dst = ARG(0), val = ARG(1), n = ARG(2);
+    if (n) memset(MEM + dst, (int)(val & 0xFFu), n);
+    RETC(dst);
+}
+
+void f_F52E30(CPU *c) {
+    uint32_t dst = ARG(0), src = ARG(1), n = ARG(2);
+    if (n) memmove(MEM + dst, MEM + src, n);
+    RETC(dst);
+}
+
+void f_F537F0(CPU *c) {
+    uint32_t dst = ARG(0), src = ARG(1), n = ARG(2);
+    if (n) memmove(MEM + dst, MEM + src, n);
+    RETC(dst);
+}
+#endif

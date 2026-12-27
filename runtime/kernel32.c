@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -720,22 +721,32 @@ SHIM(WaitForMultipleObjectsEx) {
 
 /* ===================== files ===================== */
 char g_last_cache_miss[64]; /* newest missing CachedShaders file: the shader about to be compiled */
-/* shared: fd belongs to the BSA cache below, and pos is this handle's own
- * file position (all reads use pread). cached_size >= 0 avoids repeated FUSE fstat(). */
-typedef struct { int fd; char path[1024]; int shared; off_t pos; off_t cached_size; } GFile;
+/* shared: fd belongs to the immutable archive cache (.bsa/.esm), and pos is this
+ * handle's own file position. On 64-bit hosts, mmap_base serves ReadFile/ReadFileEx
+ * via pure memcpy with ZERO syscalls / ZERO Android FUSE transitions. */
+typedef struct {
+    int fd;
+    char path[1024];
+    int shared;
+    off_t pos;
+    off_t cached_size;
+    const uint8_t *mmap_base;
+} GFile;
 
 #define MAX_BSA_CACHE 256
-static struct { char path[1024]; int fd; off_t size; } g_bsa_fd[MAX_BSA_CACHE];
+static struct { char path[1024]; int fd; off_t size; const uint8_t *mmap_base; } g_bsa_fd[MAX_BSA_CACHE];
 static int g_nbsa;
 static pthread_mutex_t g_bsa_lock = PTHREAD_MUTEX_INITIALIZER;
-static int bsa_open(const char *host, int *first, off_t *size_out) {
+static int bsa_open(const char *host, int *first, off_t *size_out, const uint8_t **mmap_out) {
     *first = 0;
     if (size_out) *size_out = -1;
+    if (mmap_out) *mmap_out = NULL;
     pthread_mutex_lock(&g_bsa_lock);
     for (int i = 0; i < g_nbsa; i++)
         if (!strcmp(g_bsa_fd[i].path, host)) {
             int fd = g_bsa_fd[i].fd;
             if (size_out) *size_out = g_bsa_fd[i].size;
+            if (mmap_out) *mmap_out = g_bsa_fd[i].mmap_base;
             pthread_mutex_unlock(&g_bsa_lock);
             return fd;
         }
@@ -743,12 +754,25 @@ static int bsa_open(const char *host, int *first, off_t *size_out) {
     if (fd >= 0 && g_nbsa < MAX_BSA_CACHE) {
         struct stat st;
         off_t sz = (fstat(fd, &st) == 0) ? st.st_size : -1;
+        const uint8_t *mm = NULL;
+#if defined(__LP64__)
+        if (sz > 0) {
+            void *p = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p != MAP_FAILED) mm = (const uint8_t *)p;
+        }
+#endif
         snprintf(g_bsa_fd[g_nbsa].path, sizeof g_bsa_fd[g_nbsa].path, "%s", host);
         g_bsa_fd[g_nbsa].fd = fd;
         g_bsa_fd[g_nbsa].size = sz;
+        g_bsa_fd[g_nbsa].mmap_base = mm;
         g_nbsa++;
         if (size_out) *size_out = sz;
+        if (mmap_out) *mmap_out = mm;
         *first = 1;
+        const char *bn = strrchr(host, '/');
+        LOG("archive: %s (%.1f MiB) %s", bn ? bn + 1 : host,
+            sz > 0 ? (double)sz / (1024.0 * 1024.0) : 0.0,
+            mm ? "mmap zero-syscall" : "pread fallback");
     } else if (fd >= 0) *first = -1;  /* cache full: an ordinary handle */
     pthread_mutex_unlock(&g_bsa_lock);
     return fd;
@@ -939,6 +963,144 @@ static void vfs_ensure_dir_locked(const char *rel_dir) {
     vfs_map_put_locked(&g_vfs_loaded, rel_dir, rh, rlen, NULL, 1);
 }
 
+/* ---------------- Persistent binary VFS index cache (port/vfs_cache.bin) ---------------- */
+#define VFS_CACHE_MAGIC 0x56465332u  /* "VFS2" */
+typedef struct {
+    uint32_t magic;
+    uint32_t reserved;
+    uint64_t fingerprint;
+    uint32_t pool_len;
+    uint32_t n_ht;
+    uint32_t n_dir;
+    uint32_t n_loaded;
+} VfsCacheHdr;
+typedef struct { uint32_t ko, vo; } VfsDiskPair;
+
+static uint64_t g_vfs_fp;
+static uint32_t g_vfs_new_dirs;
+static int g_vfs_atexit_set;
+
+static void fnv_mix(uint64_t *h, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint64_t v = *h;
+    for (size_t i = 0; i < n; i++) { v ^= p[i]; v *= 1099511628211ull; }
+    *h = v;
+}
+
+static uint64_t vfs_compute_fingerprint(const char *data_dir, const char *listp) {
+    (void)listp;
+    /* Hash ordered active mod list + Data/ and mod root mtimes (NOT mods.txt mtime,
+     * because LauncherActivity re-saves identical mods.txt on every launch). */
+    uint64_t h = 14695981039346656037ull;
+    struct stat st;
+    fnv_mix(&h, data_dir, strlen(data_dir) + 1);
+    if (stat(data_dir, &st) == 0) {
+        int64_t m[2] = {(int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec};
+        fnv_mix(&h, m, sizeof m);
+    }
+    fnv_mix(&h, &g_nvfs_mods, sizeof g_nvfs_mods);
+    for (int i = 0; i < g_nvfs_mods; i++) {
+        fnv_mix(&h, g_mod_dirs[i], g_mod_dir_len[i] + 1);
+        if (stat(g_mod_dirs[i], &st) == 0) {
+            int64_t m[2] = {(int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec};
+            fnv_mix(&h, m, sizeof m);
+        }
+    }
+    return h ? h : 1ull;
+}
+
+static void vfs_cache_save_locked(void) {
+    if (!g_vfs_ready || !g_vfs_fp || g_vfs_pool_len < 2) return;
+    char path[1100], tmp[1116];
+    snprintf(path, sizeof path, "%s/port/vfs_cache.bin", g_game_dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    VfsCacheHdr hdr;
+    hdr.magic = VFS_CACHE_MAGIC;
+    hdr.reserved = 0;
+    hdr.fingerprint = g_vfs_fp;
+    hdr.pool_len = (uint32_t)g_vfs_pool_len;
+    hdr.n_ht = (uint32_t)g_vfs_ht.len;
+    hdr.n_dir = (uint32_t)g_vfs_dir_ht.len;
+    hdr.n_loaded = (uint32_t)g_vfs_loaded.len;
+    int ok = fwrite(&hdr, sizeof hdr, 1, fp) == 1 &&
+             fwrite(g_vfs_pool, 1, g_vfs_pool_len, fp) == g_vfs_pool_len;
+    const VfsMap *maps[3] = {&g_vfs_ht, &g_vfs_dir_ht, &g_vfs_loaded};
+    for (int m = 0; m < 3 && ok; m++) {
+        for (size_t i = 0; i < maps[m]->cap; i++) {
+            if (!maps[m]->tab[i].hash) continue;
+            VfsDiskPair pr = {maps[m]->tab[i].key_off, maps[m]->tab[i].val_off};
+            if (fwrite(&pr, sizeof pr, 1, fp) != 1) { ok = 0; break; }
+        }
+    }
+    fclose(fp);
+    if (ok) rename(tmp, path);
+    else unlink(tmp);
+}
+
+static void vfs_cache_atexit(void) {
+    if (!g_vfs_ready || !g_vfs_new_dirs) return;
+    pthread_rwlock_wrlock(&g_vfs_rwlock);
+    vfs_cache_save_locked();
+    g_vfs_new_dirs = 0;
+    pthread_rwlock_unlock(&g_vfs_rwlock);
+}
+
+static int vfs_cache_load(uint64_t fp_want) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/port/vfs_cache.bin", g_game_dir);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    VfsCacheHdr hdr;
+    if (fread(&hdr, sizeof hdr, 1, fp) != 1 || hdr.magic != VFS_CACHE_MAGIC ||
+        hdr.fingerprint != fp_want || hdr.pool_len < 2 || hdr.pool_len > (64u << 20) ||
+        hdr.n_ht > 500000u || hdr.n_dir > 200000u || hdr.n_loaded > 200000u) {
+        fclose(fp);
+        return 0;
+    }
+    char *pool = malloc(hdr.pool_len);
+    if (!pool) { fclose(fp); return 0; }
+    if (fread(pool, 1, hdr.pool_len, fp) != hdr.pool_len || pool[hdr.pool_len - 1] != 0) {
+        free(pool); fclose(fp); return 0;
+    }
+    size_t total_pairs = (size_t)hdr.n_ht + hdr.n_dir + hdr.n_loaded;
+    VfsDiskPair *pairs = total_pairs ? malloc(total_pairs * sizeof(VfsDiskPair)) : NULL;
+    if (total_pairs && (!pairs || fread(pairs, sizeof(VfsDiskPair), total_pairs, fp) != total_pairs)) {
+        free(pairs); free(pool); fclose(fp); return 0;
+    }
+    fclose(fp);
+
+    free(g_vfs_pool);
+    g_vfs_pool = pool;
+    g_vfs_pool_len = hdr.pool_len;
+    g_vfs_pool_cap = hdr.pool_len;
+    VfsMap *maps[3] = {&g_vfs_ht, &g_vfs_dir_ht, &g_vfs_loaded};
+    uint32_t counts[3] = {hdr.n_ht, hdr.n_dir, hdr.n_loaded};
+    size_t off = 0;
+    for (int m = 0; m < 3; m++) {
+        size_t cap = 1024;
+        while (cap < (size_t)counts[m] * 2) cap *= 2;
+        vfs_map_grow(maps[m], cap);
+        size_t mask = maps[m]->cap - 1;
+        for (uint32_t i = 0; i < counts[m]; i++) {
+            uint32_t ko = pairs[off + i].ko, vo = pairs[off + i].vo;
+            if (ko >= hdr.pool_len || vo >= hdr.pool_len) continue;
+            const char *k = g_vfs_pool + ko;
+            uint64_t h = vfs_hash_raw(k, strlen(k));
+            size_t idx = (size_t)h & mask;
+            while (maps[m]->tab[idx].hash) idx = (idx + 1) & mask;
+            maps[m]->tab[idx].hash = h;
+            maps[m]->tab[idx].key_off = ko;
+            maps[m]->tab[idx].val_off = vo;
+            maps[m]->len++;
+        }
+        off += counts[m];
+    }
+    free(pairs);
+    return 1;
+}
+
 static void vfs_index_put(const char *drel, const char *host) {
     if (!g_vfs_ready || !drel || !*drel) return;
     char norm[1024];
@@ -994,7 +1156,15 @@ static int vfs_index_find(const char *drel, char *out, size_t outsz) {
     if (dir_loaded) return 0;
 
     pthread_rwlock_wrlock(&g_vfs_rwlock);
+    size_t prev_loaded = g_vfs_loaded.len;
     vfs_ensure_dir_locked(parent);
+    if (g_vfs_loaded.len > prev_loaded) {
+        g_vfs_new_dirs += (uint32_t)(g_vfs_loaded.len - prev_loaded);
+        if (g_vfs_new_dirs >= 16) {
+            vfs_cache_save_locked();
+            g_vfs_new_dirs = 0;
+        }
+    }
     vo = vfs_map_get_locked(&g_vfs_ht, norm, h);
     int hit = 0;
     if (vo) {
@@ -1050,8 +1220,16 @@ void rt_init_mods(void) {
             closedir(gd);
         }
     }
-    /* Seed root 0 (vanilla Data/) and roots 1..N (active mods), then scan ONLY top level. */
+    /* Seed root 0 (vanilla Data/) and roots 1..N (active mods); load persistent VFS cache if valid. */
     g_nvfs_roots = 1 + g_nvfs_mods;
+    g_vfs_fp = vfs_compute_fingerprint(data_dir, listp);
+    if (!g_vfs_atexit_set) { g_vfs_atexit_set = 1; atexit(vfs_cache_atexit); }
+    if (vfs_cache_load(g_vfs_fp)) {
+        g_vfs_ready = 1;
+        LOG("vfs: %d active mod(s), loaded persistent cache (%zu files, %zu dirs, 0 FUSE scans)",
+            g_nvfs_mods, g_vfs_ht.len, g_vfs_loaded.len);
+        return;
+    }
     char dkey[32];
     size_t dklen = (size_t)snprintf(dkey, sizeof dkey, "0:");
     vfs_map_put_locked(&g_vfs_dir_ht, dkey, vfs_hash_raw(dkey, dklen), dklen, data_dir, 1);
@@ -1061,6 +1239,8 @@ void rt_init_mods(void) {
     }
     vfs_ensure_dir_locked("");
     g_vfs_ready = 1;
+    g_vfs_new_dirs = 1;
+    vfs_cache_save_locked();
     LOG("vfs: %d active mod(s), lazy per-dir RAM cache ready (%zu top-level entries)",
         g_nvfs_mods, g_vfs_ht.len);
 }
@@ -1345,9 +1525,10 @@ SHIM(CreateFileA) {
     }
     if (fl & O_CREAT) mkdirs_for(host);
     const char *ext = strrchr(host, '.');
-    int bsa = fl == O_RDONLY && ext && !strcasecmp(ext, ".bsa"), bsa_first = 0;
+    int bsa = fl == O_RDONLY && ext && (!strcasecmp(ext, ".bsa") || !strcasecmp(ext, ".esm")), bsa_first = 0;
     off_t cached_sz = -1;
-    int fd = bsa ? bsa_open(host, &bsa_first, &cached_sz) : open(host, fl, 0644);
+    const uint8_t *mm_base = NULL;
+    int fd = bsa ? bsa_open(host, &bsa_first, &cached_sz, &mm_base) : open(host, fl, 0644);
     if (bsa && bsa_first < 0) bsa = 0;
     TRACE("CreateFileA %s -> %s fd=%d", name, host, fd);
     if (fd >= 0 && (fl & O_ACCMODE) == O_RDONLY && strstr(host, "/CachedShaders/")) {
@@ -1385,6 +1566,7 @@ SHIM(CreateFileA) {
     f->fd = fd;
     f->shared = bsa;
     f->cached_size = cached_sz;
+    f->mmap_base = mm_base;
     if (cached_sz < 0 && (fl & O_ACCMODE) == O_RDONLY) {
         struct stat st;
         if (fstat(fd, &st) == 0) f->cached_size = st.st_size;
@@ -1403,7 +1585,17 @@ SHIM(ReadFile) {
     uint32_t buf = ARG(1), n = ARG(2), ov = ARG(4);
     if (!f) { if (ARG(3)) M32(ARG(3)) = 0; rt_set_last_error(c, ERROR_INVALID_HANDLE); RET(0, 5); }
     ssize_t r;
-    if (ov) r = pread(f->fd, MEM + buf, n, (off_t)M32(ov + 8) | ((off_t)M32(ov + 12) << 32));
+    if (f->mmap_base && f->cached_size > 0) {
+        off_t off = ov ? ((off_t)M32(ov + 8) | ((off_t)M32(ov + 12) << 32)) : f->pos;
+        if (off < 0 || off >= f->cached_size) r = 0;
+        else {
+            size_t avail = (size_t)(f->cached_size - off);
+            size_t take = (size_t)n < avail ? (size_t)n : avail;
+            if (take) memcpy(MEM + buf, f->mmap_base + off, take);
+            r = (ssize_t)take;
+            if (!ov) f->pos += r;
+        }
+    } else if (ov) r = pread(f->fd, MEM + buf, n, (off_t)M32(ov + 8) | ((off_t)M32(ov + 12) << 32));
     else if (f->shared) { r = pread(f->fd, MEM + buf, n, f->pos); if (r > 0) f->pos += r; }
     else r = read(f->fd, MEM + buf, n);
     if (r < 0) r = 0;
@@ -1427,7 +1619,18 @@ static uint32_t file_ex(CPU *c, int write) {
     uint32_t buf = ARG(1), n = ARG(2), ov = ARG(3), fn = ARG(4);
     if (!f || !ov) { rt_set_last_error(c, ERROR_INVALID_HANDLE); return 0; }
     off_t off = (off_t)M32(ov + 8) | ((off_t)M32(ov + 12) << 32);
-    ssize_t r = write ? pwrite(f->fd, MEM + buf, n, off) : pread(f->fd, MEM + buf, n, off);
+    ssize_t r;
+    if (!write && f->mmap_base && f->cached_size > 0) {
+        if (off < 0 || off >= f->cached_size) r = 0;
+        else {
+            size_t avail = (size_t)(f->cached_size - off);
+            size_t take = (size_t)n < avail ? (size_t)n : avail;
+            if (take) memcpy(MEM + buf, f->mmap_base + off, take);
+            r = (ssize_t)take;
+        }
+    } else {
+        r = write ? pwrite(f->fd, MEM + buf, n, off) : pread(f->fd, MEM + buf, n, off);
+    }
     uint32_t err = r < 0 ? 30 /* ERROR_READ_FAULT */ : (!write && r == 0 && n) ? 38 /* ERROR_HANDLE_EOF */ : 0;
     if (r < 0) r = 0;
     M32(ov) = err ? 0xC0000011u : 0;

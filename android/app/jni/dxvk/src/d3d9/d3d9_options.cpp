@@ -52,7 +52,11 @@ namespace dxvk {
     this->dpiAware                      = config.getOption<bool>        ("d3d9.dpiAware",                      true);
     this->strictConstantCopies          = config.getOption<bool>        ("d3d9.strictConstantCopies",          false);
     this->strictPow                     = config.getOption<bool>        ("d3d9.strictPow",                     true);
+#ifdef __ANDROID__
+    this->lenientClear                  = config.getOption<bool>        ("d3d9.lenientClear",                  true);
+#else
     this->lenientClear                  = config.getOption<bool>        ("d3d9.lenientClear",                  false);
+#endif
     this->numBackBuffers                = config.getOption<int32_t>     ("d3d9.numBackBuffers",                0);
     this->noExplicitFrontBuffer         = config.getOption<bool>        ("d3d9.noExplicitFrontBuffer",         false);
     this->deferSurfaceCreation          = config.getOption<bool>        ("d3d9.deferSurfaceCreation",          false);

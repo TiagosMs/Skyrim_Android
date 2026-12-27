@@ -97,6 +97,7 @@ static void mix_cb(void *ud, Uint8 *stream, int len) {
 
 static void audio_open(void) {
     if (g_dev) return;
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
     g_mix_lock = SDL_CreateMutex();
     SDL_AudioSpec want = {0}, have;
     want.freq = MIX_RATE;

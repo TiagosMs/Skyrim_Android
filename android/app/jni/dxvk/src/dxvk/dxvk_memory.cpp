@@ -427,8 +427,12 @@ namespace dxvk {
     VkMemoryType type = m_memProps.memoryTypes[memTypeId];
     VkMemoryHeap heap = m_memProps.memoryHeaps[type.heapIndex];
 
-    // Default to a chunk size of 128 MiB
+    // Default to a chunk size of 128 MiB (32 MiB on Android UMA to avoid 128 MiB RSS spikes per memory type)
+#ifdef __ANDROID__
+    VkDeviceSize chunkSize = 32 << 20;
+#else
     VkDeviceSize chunkSize = 128 << 20;
+#endif
 
     // Try to waste a bit less system memory in 32-bit
     // applications due to address space constraints
