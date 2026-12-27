@@ -1,203 +1,196 @@
-# The Elder Scrolls V: Skyrim (PC, 2011) for Android
+# The Elder Scrolls V: Skyrim (2011) para Android — APEX Fork
 
-<table>
-<tr>
-<td width="70%" valign="top">
-
-An unofficial "native" Android port of the original 2011 PC version of *The Elder Scrolls V: Skyrim* (not Special Edition). It should run on any arm64 phone with Vulkan 1.1 and is tested on a Snapdragon device with an Adreno 610 GPU (Retroid Pocket Duo Lite, if anyone is curious).
-
-This repository contains no game code or data. You need your own copy of the PC game, which is used as a basis for the recompilation. Personally, I used the Steam version.
-
-Discord: http://discord.gg/df3cK2JCqs
-
-Youtube links below:
 <div align="center">
-  <a href="https://www.youtube.com/watch?v=DydEO4N8CJk">
-    <img src="https://img.youtube.com/vi/DydEO4N8CJk/maxresdefault.jpg">
-  </a>
-  <a href="https://www.youtube.com/watch?v=gk-1AfMn948">
-    <img src="https://img.youtube.com/vi/gk-1AfMn948/maxresdefault.jpg">
-  </a>
+
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.25%20APEX-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
+[![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
+[![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
+
+**Fork pessoal altamente otimizado para portáteis e smartphones Android ARM64 (foco em Snapdragon 865 / Adreno 650), baseado na recompilação estática original de [@ttom795](https://github.com/ttom795).**
+
 </div>
 
-</td>
-<td width="30%" valign="top">
-  
-## Download Statistics
+---
 
-Previous versions have been hidden due to the icon the .apk used. Older builds will be made available in the future.
+## Créditos ao Criador Original
 
-<a href="RELEASES.md"><img src="https://img.shields.io/badge/Release_Notes-View-blue"></a>
+Este projeto é um **fork pessoal** de **[ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android)**, criado por **[@ttom795](https://github.com/ttom795)**.
 
-<!-- DOWNLOAD_STATS_START -->
-<picture><img src="https://img.shields.io/badge/Archived%20Downloads-78%2C353-blue" alt="Archived Downloads"></picture>
+Todo o mérito pela arquitetura fundamental — incluindo a recompilação estática de x86-32 para ARM64 (`TESV.exe`, `d3dx9_42.dll`, `binkw32.dll`, `X3DAudio1_7.dll`), o runtime Win32/D3D9, a integração com `dxvk-native` e o port original para Android — pertence ao criador original.
 
-### Archived Releases
+- Repositório original: [github.com/ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android)
+- Discord da comunidade original: [discord.gg/df3cK2JCqs](http://discord.gg/df3cK2JCqs)
+- Histórico original de versões: [RELEASES.md](RELEASES.md)
+- Vídeos originais do criador: [Showcase 1](https://www.youtube.com/watch?v=DydEO4N8CJk) · [Showcase 2](https://www.youtube.com/watch?v=gk-1AfMn948)
 
-| Release | Downloads |
-|---|---:|
-| Version 0.60.2 | 3,739 |
-| Version 0.60.1 | 2,695 |
-| Version 0.50.8 | 5,352 |
-| Version 0.50.7 | 1,853 |
-| Version 0.50.6 | 251 |
-| Version 0.50.5 | 1,671 |
-| Version 0.50.4 | 1,301 |
-| Version 0.50.3 | 3,492 |
-| Version 0.50.2 | 698 |
-| Version 0.50.1 | 1,506 |
-| Version 0.40.5 | 5,959 |
-| Version 0.40.1 | 10,681 |
-| Version 0.30.15 | 3,047 |
-| Version 0.30.6 | 10,776 |
-| Version 0.30.5 | 1,852 |
-| Version 0.30.4 | 333 |
-| Version 0.27.6 | 4,963 |
-| Version 0.27.5 | 3,713 |
-| Version 0.27.3 | 1,533 |
-| Version 0.27.2 | 874 |
-| Version 0.25.1 | 2,418 |
-| Version 0.25 | 1,160 |
-| Version 0.24.2 | 1,955 |
-| Version 0.23 | 3,523 |
-| Version 0.22 | 242 |
-| Version 0.21 | 1,402 |
-| Version 0.20 | 126 |
-| Version 0.19.1 | 44 |
-| Version 0.18 | 1,133 |
-| Version 0.17 | 61 |
+> **Importante:** Este repositório **não contém** nenhum arquivo, executável ou dado do jogo. Você precisa fornecer sua própria cópia de PC de *The Elder Scrolls V: Skyrim* (2011 / Legendary Edition, 32-bit).
 
-**Archived downloads: 78,353**
-<!-- DOWNLOAD_STATS_END -->
+---
 
-</td>
-</tr>
-</table>
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.25 APEX`)
 
-## Functionality
-- **Static recompilation.** This project is *not* a decompilation but a recompilation; Basically, it's just converting one type of code to another rather than re-creating the original source. `TESV.exe`, `d3dx9_42.dll`, `binkw32.dll` and `X3DAudio1_7.dll` are all recompiled. Up to version 0.23 and some SKSE functionality was done with assistance using Claude, with updates since primarily (again, SKSE) being done by hand.
-- **Multi-core:** the game's threads run on all cores, like on PC. ARM orders memory more loosely than x86, so the recompiler uses ARM's load-acquire/store-release instructions for shared memory to keep x86 behaviour.
-- **Graphics:** For builds compiled with the current source, it uses a patched [dxvk-native](https://github.com/Joshua-Ashton/dxvk-native) (native-1.9.2b) that translates D3D9 to Vulkan 1.1.
-- **Platform:** SDL2 2.30.9 is used for the window, input, audio and the Android activity. There is an optional on-screen overlay for phones without a controller. XAudio2 is reimplemented on top of SDL2.
+### 1. Recompilador Estático, ABI ARM64 & Compilação (`v0.23` – `v0.25 APEX`)
+- **ABI ARM64 de Registradores Fixos + Locais SSA (`reg_abi_arm64.S`, `lift_prelude.h`)**:
+  - `x20..x28` carregam `CPU*`, `MEM` e `eax..esi` através de todas as **90.390 funções levantadas** com `__attribute__((preserve_none))`, eliminando spills/reloads em memória entre chamadas guest.
+  - Dentro de cada função, `eax..esi` operam como variáveis locais SSA puras (desbloqueando LICM, GVN, CSE e vetorização do LLVM e evitando bugs de especulação do Clang 21 em registradores reservados).
+  - Trampolins out-of-line (`rt_call_bridge`, `rt_thunk_bridge`, `rt_ic2_miss_bridge`) centralizam chamadas de host/thunk/IC-miss, reduzindo drasticamente o tamanho do código gerado.
+- **`LOOP_BARRIER()` Inteligente (-83,4%)**: reduzido de 56.043 para 9.277 pontos (mantido apenas em spin-waits reais), liberando otimizações de loop e vetorização NEON em loops computacionais e de skinning.
+- **Análise de Dead-Flags & Win32 APIs Inline**: eliminação de cálculos redundantes de flags x86 e **4.032 sites inline** diretos para `Interlocked*`, `TlsGetValue`, `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `GetTickCount`, `QueryPerformanceCounter` e `RDTSC` (`cntvct_el0`).
+- **HLE Nativo ARMv8.2-A (`runtime/skyrim_hle_lifted.c`)**:
+  - `BSCRC32` (`0xD6AD70`) substituído pela instrução de hardware **`CRC32B`** (1 ciclo).
+  - `NiPoint3::Dot` (`0x472550`) com **FMA ARM64** direto.
+  - `memset`, `memcpy` e `memmove` do CRT estático redirecionados para **libc NEON** com 0 spills.
+  - `zlib 1.2.3` (descompressão de BSAs e saves) via **`libz` nativa** e matemática SSE/`d3dx9` acelerada em **NEON**.
+- **ThinLTO + PGO Real On-Device + ExtTSP**:
+  - Compilação direcionada para **ARMv8.2-A** (`-march=armv8.2-a+crc+lse+rcpc+dotprod+fp16 -mtune=cortex-a77`), `-fno-plt`, `-fvisibility=hidden`, `--gc-sections`, `--icf=safe`, `--pack-dyn-relocs=android+relr` e `-Oz` nos módulos frios (`d3dx9`, `bink`, `x3da`).
+  - Pipeline completo de **PGO real no dispositivo** (`-PlbPgoGen=ON` → captura em Whiterun 3D com **101.495 funções** e **323,6 bilhões** de execuções em `libmain.so` + `libdxvk_d3d9.so` → build final `-PlbThinLto=ON -PlbPgoUse=...` com layout de blocos **ExtTSP**).
 
-# Compilation
+### 2. Pipeline Gráfico, DXVK & Qualcomm SGSR v1 (`v0.21` – `v0.25 APEX`)
+- **Qualcomm SGSR v1 (1-Pass Spatial Upscaler)**: shader SPIR-V nativo integrado ao `DxvkSwapchainBlitter` (`dxvk_present_frag_sgsr.frag`), fazendo upscale edge-directed de `540p`/`720p` → `1080p` em 1 única passagem na GPU com custo ~0 FPS e nitidez muito superior ao bilinear.
+- **Hardware Composer (HWC) Upscaling**: redimensionamento de backbuffer via `ANativeWindow_setBuffersGeometry`, delegando a escala ao DPU do display com zero custo de GPU.
+- **D3D9 Bridge Otimizada (`runtime/d3d9_bridge.*`)**:
+  - `com_host()` inline (era o 6º maior hotspot de CPU do processo).
+  - **Cache shadow de constantes float VS (256×vec4) e PS (224×vec4)**, eliminando uploads duplicados e churn de descritores Vulkan.
+  - Tabela flat O(1) de 32 slots (`g_fast_shadows`) e `std::unordered_map` no lugar de `std::map` no espelhamento de Vertex/Index Buffers.
+- **Precisão FP16 & Correções Visuais**:
+  - Shaders DXSO otimizados com FP16 (`relaxed precision`) para maior throughput na Adreno 650.
+  - Correção de **glitch gráfico no rosto de NPCs** (FaceGen).
+  - Correção de **rastro azul ao atacar com armas** (preservação correta de alpha HDR e precisão de depth/refraction).
+  - Correção de **tela preta ao desligar e religar a tela** (sleep/resume do swapchain).
+  - VSync `MAILBOX` sem travar a fila de GPU + **Limitador de FPS** nativo (`DXVK_FRAME_RATE`: 24/30/40/45/50/60 ou sem limite).
+- **Drivers Vulkan Customizados (`libadrenotools`)**:
+  - Importação e troca de drivers **Adreno / Turnip** (`.zip`) direto pelo launcher.
+  - Proteção automática contra travamento de clock do driver KGSL em 305 MHz + suporte a **Android Performance Hint API (ADPF)**.
 
-## Game files you need
+### 3. Runtime, Memória, Despacho & Afinidade 1+3+4 (`v0.21` – `v0.25 APEX`)
+- **Despacho Polimórfico**: cache global atualizado para **32K entradas 2-way set-associative** + **inline cache polimórfico de 2 entradas (`CALL_IC2`)** por call-site indireto para chamadas virtuais C++.
+- **Alocador Heap Lock-Free por Thread (`runtime/heap.c`)**: slab cache por thread para blocos `<= 512 B` (24 blocos por classe, com proteção anti-double-free via flag `F_CACHED`), removendo contenção no mutex global do heap.
+- **Afinidade Topológica 1+3+4 (`runtime/kernel32.c`)**:
+  - Main/Render Thread fixada no cluster rápido (`cpu4-7`, prioridade `nice -8`), evitando reset de máscara pelo `core_ctl` quando `cpu7` inicia isolado e impedindo deriva para núcleos Little.
+  - Worker threads do jogo e DXVK CS/Submit nos núcleos Gold (`cpu4-6`).
+  - Threads de fundo (compilação de shaders, watchdog, timers) isoladas nos núcleos Little (`cpu0-3`).
 
-Everything comes from your own PC install of *The Elder Scrolls V: Skyrim* (2011).
+### 4. Áudio em Tempo Real & Dublagem xWMA (`v0.19` – `v0.23`)
+- **AAudio RT Direto + Mixer 5.1 NEON (`runtime/xaudio2.c`)**: callback de baixa latência direto no AAudio, mixagem 5.1 vetorizada em ARM64 NEON, correção de drops de escrita parcial de 1 ms no SDL2 e filtro DSP de-clicking, eliminando estalos no áudio.
+- **Decodificação xWMA (`HAVE_FFMPEG_WMA`)**: integração de FFmpeg estático (`wmav1`/`wmav2`/`wmapro`) para vozes e músicas, resolvendo NPCs mudos e dando suporte completo a mods de **dublagem em PT-BR**.
 
-| For building on PC | For playing on Android
-| :------------------ | -------------------:
-| TESV.exe | TESV.exe
-| TESV_Unpacked.exe | TESV_Unpacked.exe
-| d3dx9_42.dll (32-bit) | d3dx9_42.dll (32-bit)
-| binkw32.dll | binkw32.dll
-| X3DAudio1_7.dll (32-bit) | X3DAudio1_7.dll (32-bit)
-|| Data/
+### 5. VFS, BSA `mmap` & Gerenciador de Mods (`v0.19` – `v0.23`)
+- **Leitura Zero-Syscall de BSAs/ESMs**: arquivos `.bsa` e `.esm` mapeados diretamente via `mmap`, eliminando overhead de `pread`/FUSE durante streaming de mundo.
+- **Cache Persistente de VFS**: tabela em disco de 68.000+ arquivos/diretórios, cache negativo de diretórios, `fstatat` e `.nomedia` automático em `port/mods` — eliminando travamentos de 25s+ no boot com mods soltos grandes.
+- **Gerenciador de Mods VFS (`port/mods`)**:
+  - Importação assíncrona de `.zip` ou pastas (sem ANR).
+  - Detecção e divisão automática de pacotes **FOMOD / multi-opção** em módulos individuais.
+  - Ativar/desativar mods individualmente, reordenar prioridade, detectar conflitos de arquivos e validar masters TES4 (`.esp`/`.esm`), com suporte completo a tradução PT-BR (incluindo Main Menu) e dublagem.
 
-`d3dx9_42.dll` and `X3DAudio1_7.dll` come from the DirectX June 2010 redistributable (`C:\Windows\SysWOW64` on a PC that has it, or Steam's `_CommonRedist\DirectX` folder). `binkw32.dll` is in the game folder.
+### 6. Compatibilidade & Launcher Console OLED (`v0.1` – `v0.25`)
+- **Suporte a Cópias Pessoais / DRM-Free**: aceita qualquer cópia 32-bit desempacotada de *Skyrim* (2011 / Legendary Edition) sem trava SHA-1 exclusiva da Steam (além de `TESV_unpacked.exe`), com `applicationId` próprio (`com.tiagosms.skyrim`) para instalação paralela ao app original.
+- **Launcher em 5 Abas (Design Console OLED)**:
+  - **Jogar**: card interativo com último save `.ess` detectado, pills de perfil ativo (`SGSR`, `HWC`, `FP16`, driver, FPS) e boot em 1 toque.
+  - **Gráficos**: perfis rápidos 1-clique (*Bateria 30*, *Equilibrado 30*, *Qualidade 30*, *60 FPS Experimental*), resolução, presets INI, editor rápido de FOV e densidade de grama, seletor de driver Vulkan, Qualcomm SGSR v1, HWC, FP16, limitador e contador de FPS/ms.
+  - **Mods**: instalação, ativação, ordem de carga e auditoria de conflitos.
+  - **Controles**: suporte integral a controles físicos (Xbox/HID/portáteis), testador visual de gamepad em tempo real, zona morta, combos com botão `Select` e opção de ocultar overlay touch automaticamente.
+  - **Sistema**: gerenciamento de saves e diagnósticos do dispositivo/port.
 
-#### Which executable?
+---
 
-- **Any 32-bit unpacked / DRM-free copy of *Skyrim* (2011 / Legendary Edition)** (`TESV.exe` without SteamStub `.bind`, or Steam `TESV.exe` unpacked with Steamless into `TESV_unpacked.exe`).
-- `TESV.exe` 1.9.32.0.8 matches the default build fingerprint directly (no Steam-only SHA-1 lock in this fork).
-- Other 32-bit 2011 builds/patches can be recompiled with `tools/regen_gen.sh GAME [DLL_DIR]`; `tools/skyrim_pe.py` auto-discovers runtime hook addresses and emits `gen/skyrim_build.h` + `gen/skyrim_build.properties`.
-- **GOG / Steam Special Edition & Anniversary Edition (`SkyrimSE.exe`) are 64-bit DirectX 11 and incompatible** (GOG never released the 2011 32-bit version).
-- DLC (`Dawnguard`, `HearthFires`, `Dragonborn`) and `Update.esm` are supported; consider omitting `HighResTexturePack01-03.*` on Android to save ~4.7 GB and avoid 32-bit memory limits.
+## Desempenho Medido (Snapdragon 865 / Adreno 650)
 
-See 3. Installing for instructions.
+Testado em **MANGMI Pocket_Max** (Snapdragon 865, Adreno 650, Android 13, 1920×1080 120 Hz OLED) na cena 3D aberta fora de Whiterun com **FPS desbloqueado** (driver do sistema Adreno, `FP16=on`):
 
-## 1. Building
+| Preset (Whiterun 3D, FPS livre) | v0.24 (Baseline) | v0.25 APEX | Observação |
+|---|---:|---:|---|
+| `540p Baixo` + HWC | 48,8 FPS (20,5 ms) | **53,1 FPS (18,8 ms)** | Ganho puro de CPU (pré-ThinLTO/PGO) |
+| `540p Baixo` + **Qualcomm SGSR v1** | — | **54,0 FPS (18,6 ms)** | Upscale 1080p nítido com custo ~0 FPS |
+| `720p Equilibrado` (Adreno vs Turnip) | 45,4 FPS (vs 30,8 Turnip) | **30 FPS cravados c/ folga** | Recomendado (também ótimo com SGSR v1) |
+| Uso de CPU da Main Thread (Menu) | ~60% | **~42%** | Medido no APK final ThinLTO + PGO |
 
-The build has two stages:
-1. Generate `gen/` from your game files. This is slow, runs once, and must be redone only when `tools/lift.py` changes.
-2. Build the APK with Gradle, the Android NDK and CMake.
+> **Recomendação para Snapdragon 865:** use o **driver do sistema Adreno** (+47% mais rápido que Turnip no port) em **720p Equilibrado (30 FPS)** ou **540p/720p + Qualcomm SGSR v1** (*Gráficos → Avançado*).
 
-Linux (or WSL) is the easiest host for stage 1. Stage 2 works on Windows, Linux and macOS.
+---
 
-### 1.1 Generate the recompiled code
+## Arquivos do Jogo Necessários
 
-Requirements: Python 3.10+, plus `pip install capstone==5.0.9 pefile==2024.8.26`. `unicorn==2.0.1.post1` is only needed for `tools/difftest.py`, the lifter self-test.
+Todos os arquivos vêm da sua instalação de PC de *The Elder Scrolls V: Skyrim* (2011 / Legendary Edition, **32-bit DirectX 9**):
 
-Put your files (see above) in a folder, called `GAME` here, then run from the repository root:
+| Para compilar no PC | Para jogar no Android |
+|---|---|
+| `TESV.exe` (ou `TESV_unpacked.exe`) | `TESV.exe` (ou `TESV_unpacked.exe`) |
+| `d3dx9_42.dll` (32-bit) | `d3dx9_42.dll` (32-bit) |
+| `binkw32.dll` | `binkw32.dll` |
+| `X3DAudio1_7.dll` (32-bit) | `X3DAudio1_7.dll` (32-bit) |
+| | `Data/` |
+
+- **Qual executável usar:** qualquer `TESV.exe` 32-bit (2011 / Legendary Edition) sem DRM/SteamStub (ou Steam desempacotado com Steamless). DLCs (`Dawnguard`, `HearthFires`, `Dragonborn`) e `Update.esm` funcionam normalmente. Recomenda-se omitir `HighResTexturePack01-03.*` para economizar ~4,7 GB e evitar o limite de memória de 32-bit.
+- **Incompatíveis:** *Special Edition* e *Anniversary Edition* (`SkyrimSE.exe` da Steam/GOG) são 64-bit DirectX 11 e não funcionam neste port.
+- `d3dx9_42.dll` e `X3DAudio1_7.dll` (32-bit) vêm do DirectX June 2010 Redistributable (`C:\Windows\SysWOW64` ou `_CommonRedist\DirectX`).
+
+---
+
+## Compilação
+
+### Requisitos
+- **Stage 1 (Lifting — Linux/WSL):** Python 3.10+, `capstone==5.0.9`, `pefile==2024.8.26` (`unicorn==2.0.1.post1` apenas para `tools/difftest.py`).
+- **Stage 2 (APK — Linux/macOS/Windows):** JDK 17+, Android SDK Platform 34, Build-Tools 34, CMake 3.22.1, **NDK r29 (`29.0.14206865`)** com Clang 21.
+
+### 1. Gerar o código recompilado (`gen/`)
+Coloque os binários na pasta `GAME/` e execute na raiz do repositório:
 
 ```sh
-tools/regen_gen.sh GAME
+LIFT_GAME=skyrim tools/regen_gen.sh GAME
 ```
 
-The script runs discovery and lifting for the four modules. Any functions the port replaces with host code are renamed `f_<addr>_guest` automatically, via `HOST_OVERRIDES` in `tools/lift.py`, so no manual edits are needed:
-
-| Module | Load address | Output |
-|---|---|---|
-| `TESV_unpacked.exe` | its own (0x400000) | `gen/exe_00.c` … `exe_63.c`, `exe_table.c`, `funcs_exe.h` |
-| `d3dx9_42.dll` | 0x08000000 | `gen/d3dx9_*.c` |
-| `binkw32.dll` | 0x09000000 | `gen/bink_*.c` |
-| `X3DAudio1_7.dll` | 0x0A000000 | `gen/x3da_*.c` |
-
-Discovery of `TESV_unpacked.exe` takes several hours. After a change to `tools/discover.py`, `tools/rediscover.py` updates `analysis/` in seconds instead. Lifting takes about 15 minutes. The generated C is around 340 MB.
-
-### 1.2.1 Build the APK
-
-Requirements:
-- JDK 17 or newer (Android Studio's bundled JBR works).
-- Android SDK Platform 34, Build-Tools 34, CMake 3.22.1.
-- NDK r27 or newer (built with 29.0.14206865).
-
-Install them with Android Studio's SDK Manager, or from the command line:
-
-```sh
-sdkmanager "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;29.0.14206865"
-```
-
-Optionally install the real launcher icon from your copy: `python3 tools/make_icon.py GAME/TESV_unpacked.exe`.
-
-Then build:
-
+### 2. Build padrão (ARM64 Fixed-Reg ABI + SGSR v1)
 ```sh
 cd android
-# Linux/macOS
-./gradlew assembleDebug -PndkVersion=29.0.14206865
-# Windows
-gradlew.bat assembleDebug "-PndkVersion=29.0.14206865"
+./gradlew assembleDebug -PndkVersion=29.0.14206865 -PlbGenJobs=3
+```
+*(O APK é gerado em `android/app/build/outputs/apk/debug/app-debug.apk`. Mesmo na variante `debug`, o código nativo é compilado em `CMAKE_BUILD_TYPE=Release`.)*
+
+### 3. Build APEX Completo (ThinLTO + PGO On-Device + ExtTSP)
+```sh
+# 1) Build instrumentado para coletar perfil real no aparelho
+cd android
+./gradlew assembleDebug -PndkVersion=29.0.14206865 -PlbGenJobs=3 -PlbPgoGen=ON
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 2) Jogue ~60s em mundo aberto (o watchdog grava cache/sky_*.profraw automaticamente),
+#    extraia e mescle o perfil:
+llvm-profdata merge -output=../pgo/skyrim.profdata sky_*.profraw
+
+# 3) Build final com ThinLTO + PGO + ExtTSP
+./gradlew assembleDebug -PndkVersion=29.0.14206865 -PlbGenJobs=3 \
+  -PlbThinLto=ON -PlbPgoUse=../pgo/skyrim.profdata
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+### Build Desktop (Linux x86-64, para debug)
+`desktop/build.sh` gera `build/lb` (requer `clang`, `cmake`, `ninja`, SDL2 e Vulkan dev). Execute com `build/lb GAME_DIR SAVE_DIR`.
 
-- The first build takes 15 to 60 minutes. Each recompiled file needs 1 to 2 GB of RAM to compile, so parallel compiles are capped with `LB_GEN_JOBS` (default 3). With more RAM, raise it in `android/app/build.gradle` by adding `"-DLB_GEN_JOBS=6"` to the cmake `arguments`.
-- `debug` builds compile the native code optimised anyway (`CMAKE_BUILD_TYPE=Release`). A real debug build is too slow to play.
-- If you apply a patch from an archive, `touch` the extracted files. Archives keep old timestamps, and Ninja will otherwise skip recompiling them.
+---
 
-### 1.2.2 Desktop build (Linux, for testing)
-`desktop/build.sh` builds `build/lb`, a Linux x86-64 binary of the same port, which is useful for debugging with a desktop GPU. It needs clang, cmake, ninja, SDL2 and Vulkan development files. Run it as `build/lb GAME_DIR SAVE_DIR`.
+## Instalação no Android
 
-Useful environment variables:
-| Variable | Effect |
+Requisitos: Android 9+ (ARM64) com Vulkan 1.1, 3 GB+ de RAM e ~7 GB livres.
+
+1. Instale o APK (`adb install -r app-debug.apk` ou pelo gerenciador de arquivos).
+2. Copie os arquivos do jogo (`TESV.exe`, DLLs e pasta `Data/`) para uma pasta fora de `Android/data` (ex.: `Armazenamento Interno/Skyrim/`).
+3. Abra o app, selecione a pasta do Skyrim e conceda permissão de armazenamento.
+4. Escolha seu perfil na aba **Gráficos** (dica: teste **Qualcomm SGSR v1** em *Avançado*) e clique em **Jogar**.
+
+Saves, logs (`log.txt`), mods (`port/mods`) e INIs ficam em `<pasta-do-jogo>/port/`, preservados mesmo ao desinstalar o app.
+
+Switches opcionais (crie um arquivo vazio em `port/save/`):
+| Arquivo | Efeito |
 |---|---|
-| `LB_WINDOW=WxH` | Window size. |
-| `LB_TOUCH=1` | Enables the touch overlay on desktop (mouse = touch). |
-| `LB_LOG=n` | Log level. |
-| `LB_KEYS`, `LB_KEYFIFO`, `LB_PADONLY=1` | Scripted input for automated tests. |
-| `LB_D3DTRACE=from:to` | Logs D3D9 calls for those frames. |
-| `LB_BCEMU=1` | Decodes DXT/BC textures on the CPU. |
-| `LB_NOSCALED=1` | Uses the phone's vertex format path (Adreno has no SCALED vertex formats). |
+| `singlecore.txt` | Executa todas as threads guest em 1 núcleo (útil para isolar bugs de concorrência). |
+| `allcores.txt` | Desativa a afinidade 1+3+4 e libera todos os núcleos. |
+| `noprof.txt` | Desativa o profiler de amostragem no `log.txt`. |
 
-## 3. Installing
+---
 
-Requirements: an arm64 Android phone with Android 9 or newer and Vulkan 1.1 (most Snapdragon 6xx/7xx/8xx devices from 2018 on), 3 GB of RAM or more, and about 7 GB of free space.
+## Aviso Legal e Licenças
 
-1. **Install the APK.** Copy it to the phone and open it, allowing "Install unknown apps" for your file manager or browser, or use `adb install -r Skyrim-<version>.apk`. Newer versions install over older ones.
-2. **Copy the game files** listed above into one folder anywhere outside `Android/data`, for example `Internal storage/Skyrim/`. The `Data` folder goes inside it, next to the exe and DLLs.
-   - From a PC: connect by USB (File transfer mode) and copy them in, or run `adb push <your folder>/. /sdcard/Skyrim/`.
-3. **Start the app**, tap **Choose Skyrim folder** and pick that folder. Allow the storage prompt. The launcher says **Ready** when everything is there, or lists what's missing.
-4. **Pick your settings and tap Play.**
+*The Elder Scrolls*, *Skyrim*, *Bethesda* e todos os nomes e assets relacionados pertencem aos seus respectivos proprietários. Este projeto não é afiliado nem endossado pela Bethesda. Não redistribua arquivos gerados a partir do executável ou dados do jogo.
 
-Everything the port writes goes into a `port` folder inside your Skyrim folder: `log.txt`, `last_exit.txt` and your saves (`port/save/Documents/My Games/Skyrim`). Nothing is stored in `Android/data`, so uninstalling the app keeps your saves.
-
-Switches: create an empty file with one of these names in `port/save/`:
-| File | Effect |
-|---|---|
-| `singlecore.txt` | Runs all of the game's threads on one core (slower, but rules out threading problems). |
-| `noprof.txt` | Turns off the sampling profiler in the log. |
-
-## Legal
-The Elder Scrolls, Skyrim, Bethesda and all related names and assets belong to their respective owners. This project is not affiliated with or endorsed by them. Do not redistribute anything produced from the game or game files. Third-party code keeps its own licenses: SDL2 (zlib) in `android/app/jni/SDL2`, dxvk-native (zlib) in `android/app/jni/dxvk`.
+- Projeto base e licença: [ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android) · [LICENSE.md](LICENSE.md)
+- Componentes de terceiros mantêm suas licenças originais: **SDL2** (zlib), **dxvk-native** (zlib), **libadrenotools** (BSD-3), **FFmpeg** (LGPL/GPL conforme build) e **Qualcomm SGSR v1** (BSD-3).
