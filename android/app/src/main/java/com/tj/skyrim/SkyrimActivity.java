@@ -39,6 +39,9 @@ public class SkyrimActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         saveLastExit();
         SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (!prefs.getBoolean("migrated_r11_off_v24", false)) {
+            prefs.edit().putBoolean("adv_r11g11b10f", false).putBoolean("migrated_r11_off_v24", true).apply();
+        }
         try {
             boolean vsync = prefs.getBoolean("vsync", false);
             Os.setenv("SKY_VSYNC", vsync ? "1" : "0", true);
@@ -48,7 +51,7 @@ public class SkyrimActivity extends SDLActivity {
                 prefs.getString("vulkan_driver", ""),
                 prefs.getBoolean("gpu_turbo", true),
                 prefs.getBoolean("adv_hwc", true),
-                prefs.getBoolean("adv_r11g11b10f", true),
+                prefs.getBoolean("adv_r11g11b10f", false),
                 prefs.getBoolean("adv_fp16", true),
                 prefs.getBoolean("adv_tu_noconform", true));
         super.onCreate(savedInstanceState);

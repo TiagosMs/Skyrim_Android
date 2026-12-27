@@ -26,15 +26,32 @@ namespace dxvk {
         m_analysis->highpTempMask |= (1u << r.id.num);
     };
 
+    // Track temp-to-temp data dependencies so highp requirements propagate
+    // transitively backwards in finalize() (protects multi-hop UV, depth, and
+    // weapon-refraction coordinate math from FP16 truncation).
+    if (ctx.dst.id.type == DxsoRegisterType::Temp && ctx.dst.id.num < 32 &&
+        opcode != DxsoOpcode::TexKill) {
+      uint32_t deps = 0;
+      for (uint32_t i = 0; i < 3; i++) {
+        if (ctx.src[i].id.type == DxsoRegisterType::Temp && ctx.src[i].id.num < 32)
+          deps |= (1u << ctx.src[i].id.num);
+      }
+      m_depMask[ctx.dst.id.num] |= deps;
+    }
+
     // Any temp register used for texture coordinates, depth output, derivatives,
-    // transcendentals, or control-flow predicates stays FP32; remaining fragment temps
-    // safely qualify for Adreno 650 2x-throughput FP16 (RelaxedPrecision).
+    // comparisons, texkill, transcendentals, or control-flow predicates stays FP32;
+    // remaining fragment color/lighting temps qualify for Adreno 650 FP16.
     if (ctx.dst.id.type == DxsoRegisterType::DepthOut) {
       markHighp(ctx.src[0]);
       markHighp(ctx.src[1]);
       markHighp(ctx.src[2]);
     }
     switch (opcode) {
+      case DxsoOpcode::TexKill:
+        // SM2+/1.4 TexKill reads ctx.dst (not ctx.src[0]).
+        markHighp(ctx.dst);
+        break;
       case DxsoOpcode::Tex:
       case DxsoOpcode::TexCoord:
       case DxsoOpcode::TexBem:
@@ -53,7 +70,6 @@ namespace dxvk {
       case DxsoOpcode::TexDp3:
       case DxsoOpcode::TexM3x3:
       case DxsoOpcode::TexDepth:
-      case DxsoOpcode::TexKill:
       case DxsoOpcode::DsX:
       case DxsoOpcode::DsY:
       case DxsoOpcode::If:
@@ -64,10 +80,14 @@ namespace dxvk {
       case DxsoOpcode::TexLdl:
       case DxsoOpcode::Ifc:
       case DxsoOpcode::BreakC:
+      case DxsoOpcode::Slt:
+      case DxsoOpcode::Sge:
         markHighp(ctx.src[0]);
         markHighp(ctx.src[1]);
         break;
       case DxsoOpcode::TexLdd:
+      case DxsoOpcode::Cmp:
+      case DxsoOpcode::Cnd:
         markHighp(ctx.src[0]);
         markHighp(ctx.src[1]);
         markHighp(ctx.src[2]);
@@ -122,6 +142,17 @@ namespace dxvk {
 
   void DxsoAnalyzer::finalize(size_t tokenCount) {
     m_analysis->bytecodeByteLength = tokenCount * sizeof(uint32_t);
+
+    // Transitive backward propagation of FP32 precision across temp dependencies.
+    uint32_t mask = m_analysis->highpTempMask;
+    for (uint32_t prev = 0; prev != mask; ) {
+      prev = mask;
+      for (uint32_t d = 0; d < 32; d++) {
+        if (mask & (1u << d))
+          mask |= m_depMask[d];
+      }
+    }
+    m_analysis->highpTempMask = mask;
   }
 
 }

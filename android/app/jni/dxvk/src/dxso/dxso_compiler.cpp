@@ -1175,16 +1175,8 @@ namespace dxvk {
           m_interfaceSlots.outputSlots |= 1u << idx;
           m_module.decorateLocation(m_ps.oColor[idx].id, idx);
           m_module.decorateIndex(m_ps.oColor[idx].id, 0);
-#ifdef __ANDROID__
-          {
-            static bool s_fp16Ps = []() {
-              const char* e = std::getenv("SKY_FP16_PS");
-              return !e || std::atoi(e) != 0;
-            }();
-            if (s_fp16Ps)
-              m_module.decorate(m_ps.oColor[idx].id, spv::DecorationRelaxedPrecision);
-          }
-#endif
+          // Keep oC0..oC3 at full FP32 precision so R32F depth and A16B16G16R16(F)
+          // refraction/HDR render targets are never quantized to FP16 on store.
 
           m_entryPointInterfaces.push_back(m_ps.oColor[idx].id);
           m_usedRTs |= (1u << idx);
@@ -2167,8 +2159,7 @@ namespace dxvk {
         return !e || std::atoi(e) != 0;
       }();
       if (s_fp16Ps) {
-        bool safeDst = ctx.dst.partialPrecision || ctx.dst.saturate
-                    || ctx.dst.id.type == DxsoRegisterType::ColorOut
+        bool safeDst = ctx.dst.partialPrecision
                     || (ctx.dst.id.type == DxsoRegisterType::Temp && m_analysis != nullptr &&
                         ctx.dst.id.num < 32 && !(m_analysis->highpTempMask & (1u << ctx.dst.id.num)));
         bool safeOp = opcode == DxsoOpcode::Add || opcode == DxsoOpcode::Sub
@@ -2176,9 +2167,7 @@ namespace dxvk {
                    || opcode == DxsoOpcode::Dp3 || opcode == DxsoOpcode::Dp4
                    || opcode == DxsoOpcode::Dp2Add || opcode == DxsoOpcode::Lrp
                    || opcode == DxsoOpcode::Min || opcode == DxsoOpcode::Max
-                   || opcode == DxsoOpcode::Abs || opcode == DxsoOpcode::Frc
-                   || opcode == DxsoOpcode::Cmp || opcode == DxsoOpcode::Cnd
-                   || opcode == DxsoOpcode::Slt || opcode == DxsoOpcode::Sge;
+                   || opcode == DxsoOpcode::Abs;
         if (safeDst && safeOp)
           m_module.decorate(result.id, spv::DecorationRelaxedPrecision);
       }

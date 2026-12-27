@@ -190,6 +190,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         super.onCreate(b);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (!prefs.getBoolean("migrated_r11_off_v24", false)) {
+            prefs.edit().putBoolean("adv_r11g11b10f", false).putBoolean("migrated_r11_off_v24", true).apply();
+        }
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         buildUi();
         selectTab(TAB_PLAY, false);
@@ -523,9 +526,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         String[][] pDefs = {
                 {"Bateria 30", "540p · 30 FPS", "Menor calor e máxima autonomia"},
-                {"Equilibrado 30", "720p · 30 FPS", "HWC + FP16 · 30 FPS cravados"},
-                {"Qualidade 30", "720p · 30 FPS", "Sombras e distância elevados"},
-                {"60 FPS Exp.", "540p · 60 FPS", "Havok 60 Hz · gráficos leves"}
+                {"Equilibrado 30", "720p · 30 FPS", "Recomendado · HWC + FP16 · 30 cravados"},
+                {"Qualidade 30", "720p · 30 FPS", "Sombras e distância elevados (Adreno)"},
+                {"Fluido 40", "540p · 40 FPS", "Divisor 3:1 (120 Hz) · Turnip e Adreno"}
         };
         for (int i = 0; i < 4; i++) {
             final int idx = i;
@@ -706,8 +709,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         advancedContainer.addView(LauncherUi.divider(this));
         addSwitch(advancedContainer, "adv_hwc", "Upscaling Hardware HWC (0 ms)",
                 "Usa compositor MDP do Snapdragon para escalar 720p -> 1080p sem custo de GPU", true, null);
-        addSwitch(advancedContainer, "adv_r11g11b10f", "HDR Compacto R11G11B10F (TBDR)",
-                "Reduz pela metade o tráfego GMEM do render target HDR no Adreno 650", true, null);
+        addSwitch(advancedContainer, "adv_r11g11b10f", "HDR Compacto R11G11B10F (Exp.)",
+                "Experimental: remove canal Alpha/Sign do HDR (ganho <1 FPS; pode causar rastro azul ao atacar)", false, null);
         addSwitch(advancedContainer, "adv_fp16", "Shaders FP16 (RelaxedPrecision)",
                 "Executa ALU segura de Pixel Shaders em meia precisão (2× throughput no Adreno)", true, null);
         addSwitch(advancedContainer, "gpu_turbo", "Performance Hint Adreno (ADPF)",
@@ -1055,10 +1058,10 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         int hTarget = (idx == 0 || idx == 3) ? 540 : 720;
         int resIdx = findModeForHeight(curModes, hTarget);
         setStepper("res", resIdx);
-        setStepper("fps_limit", idx == 3 ? 6 : 2); // 60 FPS vs 30 FPS
+        setStepper("fps_limit", idx == 3 ? 3 : 2); // 40 FPS (3:1 @ 120 Hz) vs 30 FPS (4:1)
         setSwitch("vsync", false);
         setSwitch("adv_hwc", true);
-        setSwitch("adv_r11g11b10f", true);
+        setSwitch("adv_r11g11b10f", false);
         setSwitch("adv_fp16", true);
         setSwitch("gpu_turbo", true);
         setSwitch("perf_60fps", true);
@@ -1829,7 +1832,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                 FPS_LIMITS[sel("fps_limit")], prefs.getInt("ini_fov", 80),
                 drvDesc,
                 chk("adv_hwc", true) ? "ON" : "OFF",
-                chk("adv_r11g11b10f", true) ? "ON" : "OFF",
+                chk("adv_r11g11b10f", false) ? "ON" : "OFF",
                 chk("adv_fp16", true) ? "ON" : "OFF",
                 activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));
         diagText.setText(folderReady

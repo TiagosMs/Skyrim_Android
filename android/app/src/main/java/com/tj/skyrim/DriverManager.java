@@ -390,6 +390,15 @@ public final class DriverManager {
             DriverInfo drv = findDriver(ctx, selectedId);
             String cacheTag = (drv != null) ? drv.id : "system";
             File persistRoot = ctx.getNoBackupFilesDir();
+            // One-time shader cache reset when DXVK FP16/HDR shader ABI changes
+            File abiStamp = new File(persistRoot, "shader_abi_v24.ok");
+            if (!abiStamp.isFile()) {
+                deleteRecursive(new File(persistRoot, "dxvk_cache"));
+                deleteRecursive(new File(persistRoot, "mesa_cache"));
+                deleteRecursive(new File(ctx.getCacheDir(), "dxvk_cache"));
+                deleteRecursive(new File(ctx.getCacheDir(), "mesa_cache"));
+                try { abiStamp.createNewFile(); } catch (Throwable ignored2) {}
+            }
             File dxvkCache = new File(new File(persistRoot, "dxvk_cache"), cacheTag);
             dxvkCache.mkdirs();
             Os.setenv("DXVK_STATE_CACHE_PATH", dxvkCache.getAbsolutePath(), true);

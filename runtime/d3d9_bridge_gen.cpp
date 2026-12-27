@@ -368,7 +368,10 @@ static void B_IDirect3DDevice9_GetClipPlane(CPU *c) {
 static void B_IDirect3DDevice9_SetRenderState(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
     uint32_t st = ARG(1), val = ARG(2);
-    bool cached = st < 256u && g_d3d9_sc.begin_owner_check(self);
+    /* Never cache FOURCC driver-hack trigger states (RESZ/ATOC/NVDB). */
+    bool cached = st < 256u && st != D3DRS_POINTSIZE &&
+                  st != D3DRS_ADAPTIVETESS_X && st != D3DRS_ADAPTIVETESS_Y &&
+                  g_d3d9_sc.begin_owner_check(self);
     if (cached && (g_d3d9_sc.rs_valid[st >> 5] & (1u << (st & 31))) && g_d3d9_sc.rs_val[st] == val)
         RET(D3D_OK, 3);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetRenderState", 2);
@@ -558,6 +561,8 @@ static void B_IDirect3DDevice9_DrawPrimitiveUP(CPU *c) {
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::DrawPrimitiveUP", 4);
     if (g_bisect && d3d_skip_draw()) { RET(0, 5); return; }
     auto r = bridge_call(self, &IDirect3DDevice9::DrawPrimitiveUP, ARG(1), ARG(2), GPTR(ARG(3)), ARG(4));
+    /* D3D9 spec: DrawPrimitiveUP resets stream 0 VB to NULL. */
+    g_d3d9_sc.stream_valid &= ~1u;
     RET((uint32_t)r, 5);
 }
 
@@ -566,6 +571,9 @@ static void B_IDirect3DDevice9_DrawIndexedPrimitiveUP(CPU *c) {
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::DrawIndexedPrimitiveUP", 8);
     if (g_bisect && d3d_skip_draw()) { RET(0, 9); return; }
     auto r = bridge_call(self, &IDirect3DDevice9::DrawIndexedPrimitiveUP, ARG(1), ARG(2), ARG(3), ARG(4), GPTR(ARG(5)), ARG(6), GPTR(ARG(7)), ARG(8));
+    /* D3D9 spec: DrawIndexedPrimitiveUP resets stream 0 VB and IB to NULL. */
+    g_d3d9_sc.stream_valid &= ~1u;
+    g_d3d9_sc.ptr_valid &= ~1u;
     RET((uint32_t)r, 9);
 }
 

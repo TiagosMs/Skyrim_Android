@@ -36,6 +36,7 @@ namespace dxvk {
     DxsoAnalysisInfo* m_analysis = nullptr;
 
     DxsoOpcode m_parentOpcode;
+    uint32_t m_depMask[32] = {};
 
   };
 
