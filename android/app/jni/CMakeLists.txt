@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(skyrim C CXX)
+project(skyrim C CXX ASM)
 set(CMAKE_CXX_STANDARD 17)
 # Each recompiled file needs 1-2 GB of RAM to compile; cap parallel jobs.
 set(LB_GEN_JOBS 3 CACHE STRING "parallel compiles of recompiled code")

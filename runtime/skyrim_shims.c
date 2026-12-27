@@ -692,7 +692,7 @@ static uint32_t hle_deflate_init2(uint32_t strm, int level, int method, int wbit
 }
 
 /* inflateReset(z_stream *strm) */
-void f_91A580(CPU *c) {
+void hle_91A580(CPU *c) {
     uint32_t strm = ARG(0);
     HostZSlot *s = zslot_get(strm, 0);
     if (!s) RETC((uint32_t)Z_STREAM_ERROR);
@@ -707,17 +707,17 @@ void f_91A580(CPU *c) {
 }
 
 /* inflateInit2_(z_stream *strm, int windowBits, const char *version, int stream_size) */
-void f_91A5E0(CPU *c) {
+void hle_91A5E0(CPU *c) {
     RETC(hle_inflate_init2(ARG(0), (int)ARG(1), ARG(2), (int)ARG(3)));
 }
 
 /* inflateInit_(z_stream *strm, const char *version, int stream_size) */
-void f_91A6B0(CPU *c) {
+void hle_91A6B0(CPU *c) {
     RETC(hle_inflate_init2(ARG(0), MAX_WBITS, ARG(1), (int)ARG(2)));
 }
 
 /* inflate(z_stream *strm, int flush) */
-void f_91A7C0(CPU *c) {
+void hle_91A7C0(CPU *c) {
     uint32_t strm = ARG(0);
     int flush = (int)ARG(1);
     HostZSlot *s = zslot_get(strm, 0);
@@ -743,7 +743,7 @@ void f_91A7C0(CPU *c) {
 }
 
 /* inflateEnd(z_stream *strm) */
-void f_91BDC0(CPU *c) {
+void hle_91BDC0(CPU *c) {
     uint32_t strm = ARG(0);
     HostZSlot *s = zslot_get(strm, 0);
     if (!s) RETC((uint32_t)Z_STREAM_ERROR);
@@ -756,19 +756,19 @@ void f_91BDC0(CPU *c) {
 }
 
 /* deflateInit2_(strm, level, method, wbits, memLevel, strategy, version, stream_size) */
-void f_91D5F0(CPU *c) {
+void hle_91D5F0(CPU *c) {
     RETC(hle_deflate_init2(ARG(0), (int)ARG(1), (int)ARG(2), (int)ARG(3),
                            (int)ARG(4), (int)ARG(5), ARG(6), (int)ARG(7)));
 }
 
 /* deflateInit_(strm, level, version, stream_size) */
-void f_91D810(CPU *c) {
+void hle_91D810(CPU *c) {
     RETC(hle_deflate_init2(ARG(0), (int)ARG(1), Z_DEFLATED, MAX_WBITS, 8,
                            Z_DEFAULT_STRATEGY, ARG(2), (int)ARG(3)));
 }
 
 /* deflate(z_stream *strm, int flush) */
-void f_91BE90(CPU *c) {
+void hle_91BE90(CPU *c) {
     uint32_t strm = ARG(0);
     int flush = (int)ARG(1);
     HostZSlot *s = zslot_get(strm, 1);
@@ -794,7 +794,7 @@ void f_91BE90(CPU *c) {
 }
 
 /* deflateEnd(z_stream *strm) */
-void f_91C670(CPU *c) {
+void hle_91C670(CPU *c) {
     uint32_t strm = ARG(0);
     HostZSlot *s = zslot_get(strm, 1);
     if (!s) RETC((uint32_t)Z_STREAM_ERROR);
@@ -804,24 +804,5 @@ void f_91C670(CPU *c) {
     s->used = 0;
     pthread_mutex_unlock(&g_zlock);
     RETC((uint32_t)rc);
-}
-
-/* Static MSVC CRT memset / memcpy / memmove (1,260+ direct call sites in TESV.exe) */
-void f_F52240(CPU *c) {
-    uint32_t dst = ARG(0), val = ARG(1), n = ARG(2);
-    if (n) memset(MEM + dst, (int)(val & 0xFFu), n);
-    RETC(dst);
-}
-
-void f_F52E30(CPU *c) {
-    uint32_t dst = ARG(0), src = ARG(1), n = ARG(2);
-    if (n) memmove(MEM + dst, MEM + src, n);
-    RETC(dst);
-}
-
-void f_F537F0(CPU *c) {
-    uint32_t dst = ARG(0), src = ARG(1), n = ARG(2);
-    if (n) memmove(MEM + dst, MEM + src, n);
-    RETC(dst);
 }
 #endif

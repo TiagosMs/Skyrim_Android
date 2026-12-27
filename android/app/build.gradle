@@ -28,13 +28,22 @@ android {
         buildConfigField "long", "EXPECTED_EXE_IMAGESIZE", "${expectedExeSize}L"
         minSdkVersion 28
         targetSdkVersion 29  // legacy storage: plain file access with the normal storage prompt
-        versionCode 26
-        versionName dual ? "0.24-dual" : "0.24"
+        versionCode 27
+        versionName dual ? "0.25-dual" : "0.25"
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28"
                 if (project.hasProperty('lbGenJobs')) {
                     arguments "-DLB_GEN_JOBS=${project.property('lbGenJobs')}"
+                }
+                if (project.hasProperty('lbThinLto')) {
+                    arguments "-DLB_THINLTO=${project.property('lbThinLto')}"
+                }
+                if (project.hasProperty('lbPgoGen')) {
+                    arguments "-DLB_PGO_GEN=${project.property('lbPgoGen')}"
+                }
+                if (project.hasProperty('lbPgoUse')) {
+                    arguments "-DLB_PGO_USE=${project.property('lbPgoUse')}"
                 }
                 abiFilters 'arm64-v8a'
             }

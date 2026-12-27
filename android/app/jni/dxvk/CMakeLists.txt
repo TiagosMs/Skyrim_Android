@@ -128,9 +128,22 @@ target_include_directories(dxvk_d3d9 PUBLIC include/native/directx include/nativ
 target_compile_definitions(dxvk_d3d9 PRIVATE NOMINMAX _WIN32_WINNT=0xa00 DXVK_NATIVE
     DXVK_WSI_SDL2 DXVK_PLATFORM_LINUX _FILE_OFFSET_BITS=64)
 target_compile_options(dxvk_d3d9 PRIVATE -O3
-    $<$<BOOL:${ANDROID}>:-march=armv8.2-a+lse+rcpc+dotprod+fp16>
+    $<$<BOOL:${ANDROID}>:-march=armv8.2-a+crc+lse+rcpc+dotprod+fp16>
     $<$<BOOL:${ANDROID}>:-mtune=cortex-a77>
     $<$<BOOL:${ANDROID}>:-fno-plt>
+    -ffunction-sections -fdata-sections
     "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstdint>" "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstring>"
     -Wno-deprecated-declarations -Wno-everything -fvisibility=default)
+target_link_options(dxvk_d3d9 PRIVATE -Wl,--gc-sections -Wl,--pack-dyn-relocs=android+relr)
+if(LB_PGO_GEN)
+  target_compile_definitions(dxvk_d3d9 PRIVATE LB_PGO_GEN)
+  target_compile_options(dxvk_d3d9 PRIVATE -fprofile-generate)
+  target_link_options(dxvk_d3d9 PRIVATE -fprofile-generate)
+elseif(LB_PGO_USE AND EXISTS "${LB_PGO_USE}")
+  target_compile_options(dxvk_d3d9 PRIVATE -fprofile-use=${LB_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -mllvm -enable-ext-tsp-block-placement=true)
+endif()
+if(LB_THINLTO)
+  target_compile_options(dxvk_d3d9 PRIVATE -flto=thin)
+  target_link_options(dxvk_d3d9 PRIVATE -flto=thin -Wl,--lto-O3 -Wl,--thinlto-jobs=3 -Wl,-mllvm,-enable-ext-tsp-block-placement=true)
+endif()
 target_link_libraries(dxvk_d3d9 PRIVATE SDL2 $<$<NOT:$<BOOL:${ANDROID}>>:vulkan> $<$<BOOL:${ANDROID}>:dl> $<$<BOOL:${ANDROID}>:log>)

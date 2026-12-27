@@ -51,6 +51,7 @@ public class SkyrimActivity extends SDLActivity {
                 prefs.getString("vulkan_driver", ""),
                 prefs.getBoolean("gpu_turbo", true),
                 prefs.getBoolean("adv_hwc", true),
+                prefs.getBoolean("adv_sgsr", false),
                 prefs.getBoolean("adv_r11g11b10f", false),
                 prefs.getBoolean("adv_fp16", true),
                 prefs.getBoolean("adv_tu_noconform", true));

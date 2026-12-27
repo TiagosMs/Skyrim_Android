@@ -28,3 +28,4 @@ tools/__pycache__/
 desktop/build/
 .venv/
 /android/app/jni/ffmpeg/
+/pgo/

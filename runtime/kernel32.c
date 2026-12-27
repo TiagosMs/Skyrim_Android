@@ -316,12 +316,22 @@ static void pin_guest_slot(int slot) {
         CPU_SET(g_guest_cpu, &set);
         sched_setaffinity(0, sizeof set, &set);
     } else if (g_fast_set) {
-        /* Qualcomm Android kernels reject single-core pinning to an isolated/core_ctl
-         * prime core (EINVAL on cpu7 alone), which previously stranded cpu7 at 0%.
-         * Keep all guest threads on all fast A77 cores (g_fast = cpu4-7) and boost
-         * slot 0 (Main/render) priority to nice -8 so EAS/WALT places it on Prime cpu7. */
-        sched_setaffinity(0, sizeof g_fast, &g_fast);
-        if (slot == 0) setpriority(PRIO_PROCESS, 0, -8);
+        if (slot == 0 && g_prime_cpu >= 0) {
+            /* Main/render thread: pin to fast cluster (Big+Prime, e.g. cpu4-7) at high
+             * priority (-8). Never pin solely to Prime cpu7 because Qualcomm core_ctl
+             * keeps cpu7 isolated at boot and silently resets isolated-only masks to 0-7.
+             * With workers & DXVK CS on Gold (cpu4-6), WALT promotes Main onto Prime cpu7
+             * whenever load rises while guaranteeing Main never drifts to Little cores. */
+            sched_setaffinity(0, sizeof g_fast, &g_fast);
+            setpriority(PRIO_PROCESS, 0, -8);
+        } else if (slot > 0 && g_has_big) {
+            /* Keep game worker threads on Gold cores (cpu4-6) so they never preempt
+             * the Main/render thread on Prime cpu7. */
+            if (sched_setaffinity(0, sizeof g_big, &g_big) != 0)
+                sched_setaffinity(0, sizeof g_fast, &g_fast);
+        } else {
+            sched_setaffinity(0, sizeof g_fast, &g_fast);
+        }
     }
 #else
     (void)slot;
@@ -330,8 +340,8 @@ static void pin_guest_slot(int slot) {
 
 static void pin_guest_thread(void) { pin_guest_slot(t_thread_slot); }
 
-/* Render-critical host threads (DXVK CS/Submit/Turnip): run on all fast A77 cores (cpu4-7),
- * or all non-guest cores in singlecore mode. */
+/* Render-critical host threads (DXVK CS/Submit/Turnip): dedicate Gold cores (cpu4-6)
+ * so DXVK CS doesn't fight Main on Prime cpu7, falling back to g_fast if needed. */
 void rt_host_affinity_begin(void) {
 #ifdef __ANDROID__
     pthread_once(&g_cpu_once, init_cpu_topology);
@@ -343,7 +353,8 @@ void rt_host_affinity_begin(void) {
             if (i != g_guest_cpu || n == 1) CPU_SET(i, &set);
         sched_setaffinity(0, sizeof set, &set);
     } else if (g_fast_set) {
-        sched_setaffinity(0, sizeof g_fast, &g_fast);
+        if (!g_has_big || sched_setaffinity(0, sizeof g_big, &g_big) != 0)
+            sched_setaffinity(0, sizeof g_fast, &g_fast);
     }
 #endif
 }

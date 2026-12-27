@@ -62,8 +62,10 @@ REG8H = {"ah": "eax", "ch": "ecx", "dh": "edx", "bh": "ebx"}
 UT = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}
 ST_ = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}
 BITS = {1: 8, 2: 16, 4: 32}
-SPILL = "SPILL();"
-RELOAD = "RELOAD();"
+SPILL_D = "SPILL_D();"
+RELOAD_D = "RELOAD_D();"
+SPILL_H = "SPILL_H();"
+RELOAD_H = "RELOAD_H();"
 
 
 CMP_PRED = {"eq": "a_ == b_", "lt": "a_ < b_", "le": "a_ <= b_", "unord": "a_ != a_ || b_ != b_",
@@ -151,11 +153,13 @@ HOST_OVERRIDES_MARVEL = {
 }
 HOST_OVERRIDES_SKYRIM = {
     "exe": {
-        # Statically-linked zlib 1.2.3 (BSA & savegame inflate/deflate) -> native ARM64 libz in skyrim_shims.c
+        # Statically-linked zlib 1.2.3 (BSA & savegame inflate/deflate) -> native ARM64 libz
         0x91A580, 0x91A5E0, 0x91A6B0, 0x91A7C0, 0x91BDC0,
         0x91BE90, 0x91C670, 0x91D5F0, 0x91D810,
-        # Statically-linked MSVC CRT memset / memcpy / memmove (1,260+ call sites) -> native NEON libc
+        # Statically-linked MSVC CRT memset / memcpy / memmove -> native NEON libc (0 spills)
         0xF52240, 0xF52E30, 0xF537F0,
+        # Profiled 3D gameplay hotspots -> ARMv8 hardware CRC32B & ARM64 FMA dot product
+        0xD6AD70, 0x472550,
     },
 } if pe.FILE_HEADER.TimeDateStamp == 0x51437CE5 else {}
 # LIFT_GAME=marvel|skyrim selects the overrides (runtime built with -DGAME_MARVEL / -DGAME_SKYRIM).
@@ -347,15 +351,14 @@ class Lifter:
             return "goto L_%X;" % t
         if t in self.all_funcs:
             self.calls.add(t)
-            return "{ %s f_%X(c); return; }" % (SPILL, t)
-        return "{ %s rt_call(c, 0x%Xu); return; }" % (SPILL, t)
+            return "{ %s f_%X(LIFT_ARG); return; }" % (SPILL_D, t)
+        return "{ %s RT_CALL_BRIDGE(0x%Xu); return; }" % (SPILL_D, t)
 
     def call_direct(self, t, ret):
-        pre = "esp -= 4; M32(esp) = 0x%Xu; %s " % (ret, SPILL)
         if t in self.all_funcs:
             self.calls.add(t)
-            return pre + "f_%X(c); %s" % (t, RELOAD)
-        return pre + "rt_call(c, 0x%Xu); %s" % (t, RELOAD)
+            return "esp -= 4; M32(esp) = 0x%Xu; %s f_%X(LIFT_ARG); %s" % (ret, SPILL_D, t, RELOAD_D)
+        return "esp -= 4; M32(esp) = 0x%Xu; %s RT_CALL_BRIDGE(0x%Xu); %s" % (ret, SPILL_D, t, RELOAD_D)
 
     def indirect_jump(self, i, target_expr):
         self.need_dispatch = True
@@ -747,13 +750,13 @@ class Lifter:
               "f.sf = (v_ >> 7) & 1; c->df = (v_ >> 10) & 1; f.of = (v_ >> 11) & 1; "
               "c->eflags_hi = v_ & 0x00200000u; }")
         elif mn == "cpuid":
-            e("rt_cpuid(c, &eax, &ebx, &ecx, &edx);")
+            e("{ uint32_t a_ = eax, b_ = ebx, c_ = ecx, d_ = edx; rt_cpuid(c, &a_, &b_, &c_, &d_); eax = a_; ebx = b_; ecx = c_; edx = d_; }")
         elif mn == "rdtsc":
-            e("{ uint64_t t_ = rt_rdtsc(); eax = (uint32_t)t_; edx = (uint32_t)(t_ >> 32); }")
+            e("{ uint64_t t_ = rt_cntvct_inline(); eax = (uint32_t)t_; edx = (uint32_t)(t_ >> 32); }")
         elif mn == "int3":
-            e("%s rt_int3(c, 0x%Xu);" % (SPILL, i.address))
+            e("%s rt_int3(c, 0x%Xu);" % (SPILL_H, i.address))
         elif mn == "int":
-            e("%s rt_unimpl(c, 0x%Xu, \"int\");" % (SPILL, i.address))
+            e("%s rt_unimpl(c, 0x%Xu, \"int\");" % (SPILL_H, i.address))
         elif mn.split()[-1] in ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd", "lodsb", "lodsd",
                                 "cmpsb", "cmpsd", "cmpsw", "scasb", "scasd", "scasw", "lodsw") and \
                 not (mn.endswith("movsd") and ops and ops[0].type == x86.X86_OP_REG):
@@ -1272,58 +1275,78 @@ class Lifter:
             x = self.xmm(i, ops[0])
             e("{ Xmm s_ = %s; for (int k_ = 0; k_ < 4; k_++) %s.f[k_] = (float)s_.i[k_]; }" % (src128(ops[1]), x))
         else:
-            e("%s rt_unimpl(c, 0x%Xu, \"%s\");" % (SPILL, i.address, mn))
+            e("%s rt_unimpl(c, 0x%Xu, \"%s\");" % (SPILL_H, i.address, mn))
         return o
 
     # ---------------- function ----------------
     def emit(self):
-        o = self.out
-        # A function replaced by host code keeps its guest body as f_X_guest.
-        o.append("void f_%X%s(CPU * restrict c) {" % (self.f, "_guest" if self.f in HOST_OVERRIDES.get(MOD, ()) else ""))
-        o.append("    uint8_t * const mem_ = rt_mem_base();")
-        o.append("    uint32_t eax = c->r[0], ecx = c->r[1], edx = c->r[2], ebx = c->r[3], "
-                 "esp = c->r[4], ebp = c->r[5], esi = c->r[6], edi = c->r[7];")
-        o.append("    Flags f = {0};")
-        o.append("    uint32_t jt_ = 0;")
-        o.append("    (void)mem_; (void)f; (void)jt_;")
+        hdr = "LIFT_FN void f_%X%s LIFT_SIG {" % (self.f, "_guest" if self.f in HOST_OVERRIDES.get(MOD, ()) else "")
+        body = []
         order = sorted(self.blocks)
         if order[0][0] != self.f:
-            o.append("    goto L_%X;" % self.f)
+            body.append("    goto L_%X;" % self.f)
         head = img[self.f - BASE:self.f - BASE + 5]
         frame = head[:3] == b"\x55\x8b\xec" or head == b"\x8b\xff\x55\x8b\xec"  # optional hot-patch mov edi, edi
         self.frame = frame
 
-        # Decode all blocks once and detect backward-branch loop headers so
-        # non-volatile TL*/TS* accesses still observe cross-thread updates in spin loops.
+        # Decode all blocks once and detect backward-branch spin-wait loop headers.
+        # Only spin-wait loops (small loops with non-stack loads, 0 non-stack stores,
+        # 0 calls/atomics/pauses) need LOOP_BARRIER(); computational/array/skinning loops
+        # run barrier-free so Clang unlocks full LICM, CSE, and NEON auto-vectorization.
         decoded = []
-        loop_headers = set()
-        for a, b in order:
+        back_edges = []
+        for bi, (a, b) in enumerate(order):
             insns = decode_block(a, b)
             if not insns or insns[-1].address + insns[-1].size != b:
                 raise Unsupported("decode %X" % a)
             decoded.append((a, b, insns))
+
+        nblk = len(decoded)
+        blk_idx = {a: bi for bi, (a, _, _) in enumerate(decoded)}
+        blk_has_call = [False] * nblk
+        blk_has_sh_load = [False] * nblk
+        blk_has_sh_store = [False] * nblk
+        for bi, (a, b, insns) in enumerate(decoded):
             for i in insns:
                 mn = i.mnemonic
+                if mn == "call" or mn.startswith("lock ") or mn == "pause":
+                    blk_has_call[bi] = True
+                elif mn == "xchg" and any(op.type == x86.X86_OP_MEM for op in i.operands):
+                    blk_has_call[bi] = True
+                if mn != "lea":
+                    for op in i.operands:
+                        if op.type == x86.X86_OP_MEM and not stack_op(i, op, frame):
+                            if op.access & 1:
+                                blk_has_sh_load[bi] = True
+                            if op.access & 2:
+                                blk_has_sh_store[bi] = True
                 if mn in ("loop", "jecxz") or x86.X86_GRP_JUMP in i.groups:
                     op0 = i.operands[0] if i.operands else None
                     if op0 and op0.type == x86.X86_OP_IMM:
                         t = op0.imm & 0xFFFFFFFF
-                        if t in self.block_starts and t <= i.address:
-                            loop_headers.add(t)
+                        if t in blk_idx and t <= i.address:
+                            back_edges.append((blk_idx[t], bi))
                     elif mn == "jmp":
                         if i.address in jump_tables:
                             for t in jump_tables[i.address]:
-                                if t in self.block_starts and t <= i.address:
-                                    loop_headers.add(t)
+                                if t in blk_idx and t <= i.address:
+                                    back_edges.append((blk_idx[t], bi))
                         elif not (op0 and op0.type == x86.X86_OP_MEM and not op0.mem.base and
                                   not op0.mem.index and (op0.mem.disp & 0xFFFFFFFF) in iat):
                             for bs in self.block_starts:
                                 if bs <= i.address:
-                                    loop_headers.add(bs)
+                                    back_edges.append((blk_idx[bs], bi))
+
+        loop_headers = set()
+        for h_bi, s_bi in back_edges:
+            if s_bi - h_bi <= 8:
+                any_call = any(blk_has_call[k] for k in range(h_bi, s_bi + 1))
+                any_ld = any(blk_has_sh_load[k] for k in range(h_bi, s_bi + 1))
+                any_st = any(blk_has_sh_store[k] for k in range(h_bi, s_bi + 1))
+                if not any_call and any_ld and not any_st:
+                    loop_headers.add(decoded[h_bi][0])
 
         # Backward CFG flag liveness analysis: eliminates ~65-75% of flag computations & 99.9% of parity.
-        nblk = len(decoded)
-        blk_idx = {a: bi for bi, (a, _, _) in enumerate(decoded)}
         succs = [[] for _ in range(nblk)]
         b_gen = [0] * nblk
         b_kill = [0] * nblk
@@ -1384,9 +1407,9 @@ class Lifter:
                     changed = True
 
         for bi, (a, b, insns) in enumerate(decoded):
-            o.append("L_%X:" % a)
+            body.append("L_%X:" % a)
             if a in loop_headers:
-                o.append("    LOOP_BARRIER();")
+                body.append("    LOOP_BARRIER();")
             # Compute per-instruction live_after mask backwards within this block
             la_arr = [0] * len(insns)
             cur_l = live_out[bi]
@@ -1413,17 +1436,31 @@ class Lifter:
                         ld_pending = True
                     lines = mem_order(i, lines, frame)
                 for line in lines:
-                    o.append("    " + line)
+                    body.append("    " + line)
                 if last and not self.is_term(i):
                     # fall through into the next block
                     if bi + 1 < len(order) and order[bi + 1][0] == nxt:
                         pass
                     else:
-                        o.append("    " + self.goto(nxt))
+                        body.append("    " + self.goto(nxt))
         if self.need_dispatch:
             cases = " ".join("case 0x%Xu: goto L_%X;" % (b, b) for b in sorted(self.block_starts))
-            o.append("L_dispatch:")
-            o.append("    switch (jt_) { %s default: %s rt_call(c, jt_); return; }" % (cases, SPILL))
+            body.append("L_dispatch:")
+            body.append("    switch (jt_) { %s default: %s RT_CALL_BRIDGE(jt_); return; }" % (cases, SPILL_D))
+
+        uses_edi = any("edi" in ln for ln in body)
+        sfx = "_EDI" if uses_edi else "_NOEDI"
+        o = self.out
+        o.append(hdr)
+        o.append("    LIFT_PROLOGUE%s();" % sfx)
+        for ln in body:
+            if "SPILL_" in ln or "RELOAD_" in ln or "CALL_IC2(" in ln:
+                ln = (ln.replace("SPILL_D()", "SPILL_D%s()" % sfx)
+                        .replace("RELOAD_D()", "RELOAD_D%s()" % sfx)
+                        .replace("SPILL_H()", "SPILL_H%s()" % sfx)
+                        .replace("RELOAD_H()", "RELOAD_H%s()" % sfx)
+                        .replace("CALL_IC2(", "CALL_IC2%s(" % sfx))
+            o.append(ln)
         o.append("}")
         return o
 
@@ -1443,7 +1480,7 @@ class Lifter:
                     if imp.endswith("!_setjmp3"):
                         # setjmp must run in this C frame so a later longjmp can return here
                         return ["{ esp -= 4; M32(esp) = 0x%Xu; %s if (setjmp(*rt_setjmp_slot(c, M32(esp + 4)))) { %s } "
-                                "else { rt_setjmp3(c); %s } }" % (nxt, SPILL, RELOAD, RELOAD)]
+                                "else { rt_setjmp3(c); %s } }" % (nxt, SPILL_H, RELOAD_H, RELOAD_H)]
                     impl = imp.lower()
                     if impl.endswith("!interlockedincrement"):
                         return ["{ uint32_t p_ = M32(esp); esp += 4; "
@@ -1463,6 +1500,15 @@ class Lifter:
                                 "eax = exp_; }"]
                     if impl.endswith("!getcurrentthreadid"):
                         return ["eax = M32(c->fs_base + 0x24u);"]
+                    if impl.endswith("!getlasterror"):
+                        return ["eax = M32(c->fs_base + 0x34u);"]
+                    if impl.endswith("!setlasterror"):
+                        return ["{ uint32_t e_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = e_; }"]
+                    if impl.endswith("!gettickcount"):
+                        return ["eax = rt_tick_ms();"]
+                    if impl.endswith("!queryperformancecounter"):
+                        return ["{ uint32_t p_ = M32(esp); esp += 4; uint64_t q_ = rt_cntvct_inline(); "
+                                "M32(p_) = (uint32_t)q_; M32(p_ + 4u) = (uint32_t)(q_ >> 32); eax = 1u; }"]
                     if impl.endswith("!tlsgetvalue"):
                         return ["{ uint32_t ti_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = 0; "
                                 "eax = ti_ < 64u ? M32(c->fs_base + 0xE10u + 4u * ti_) : "
@@ -1470,15 +1516,11 @@ class Lifter:
             if direct:
                 return [self.call_direct(op.imm & 0xFFFFFFFF, nxt)]
             t = self.get(i, op, 4)
-            # per-site cache of the last target's table entry (entries are
-            # immutable, so one pointer is a consistent (addr, fn) pair)
-            return ["{ uint32_t t_ = %s; esp -= 4; M32(esp) = 0x%Xu; %s { static const FnEntry *ic_; "
-                    "const FnEntry *e_ = __atomic_load_n(&ic_, __ATOMIC_RELAXED); "
-                    "if (e_ && e_->addr == t_) e_->fn(c); else rt_call_ic(c, t_, &ic_); } %s }" % (
-                t, nxt, SPILL, RELOAD)]
+            # 2-entry polymorphic per-site inline cache (zero register spills on lifted C++ vtable calls)
+            return ["{ uint32_t t_ = %s; CALL_IC2(t_, 0x%Xu); }" % (t, nxt)]
         if x86.X86_GRP_RET in i.groups:
             n = op.imm if op else 0
-            return ["esp += %d; %s return;" % (4 + n, SPILL)]
+            return ["esp += %d; %s return;" % (4 + n, SPILL_D)]
         if mn == "jmp":
             if op.type == x86.X86_OP_IMM:
                 return [self.goto(op.imm & 0xFFFFFFFF)]
@@ -1486,12 +1528,12 @@ class Lifter:
                 tgts = sorted({t for t in jump_tables[i.address] if t in self.block_starts})
                 if tgts:
                     cases = " ".join("case 0x%Xu: goto L_%X;" % (t, t) for t in tgts)
-                    return ["{ uint32_t jt_ = %s; switch (jt_) { %s default: %s rt_call(c, jt_); return; } }" % (
-                        self.get(i, op, 4), cases, SPILL)]
+                    return ["{ uint32_t jt_ = %s; switch (jt_) { %s default: %s RT_CALL_BRIDGE(jt_); return; } }" % (
+                        self.get(i, op, 4), cases, SPILL_D)]
                 return [self.indirect_jump(i, self.get(i, op, 4))]
             if op.type == x86.X86_OP_MEM and not op.mem.base and not op.mem.index and \
                     (op.mem.disp & 0xFFFFFFFF) in iat:
-                return ["{ %s rt_call(c, M32(0x%Xu)); return; }" % (SPILL, op.mem.disp & 0xFFFFFFFF)]
+                return ["{ %s RT_CALL_BRIDGE(M32(0x%Xu)); return; }" % (SPILL_D, op.mem.disp & 0xFFFFFFFF)]
             return [self.indirect_jump(i, self.get(i, op, 4))]
         if mn == "loop":
             return ["if (--ecx) %s" % self.goto(op.imm), self.goto(nxt)]
@@ -1541,8 +1583,20 @@ def main():
     print(sorted(reasons.items(), key=lambda x: -x[1])[:30])
 
     names = sorted(good)
+    funcs_hdr = (
+        '#pragma once\n#include "x86.h"\n'
+        '#if defined(__aarch64__) && defined(LB_REG_ABI)\n'
+        '#define LIFT_FN  __attribute__((preserve_none))\n'
+        '#define LIFT_SIG (void)\n'
+        '#define LIFT_ARG\n'
+        '#else\n'
+        '#define LIFT_FN\n'
+        '#define LIFT_SIG (CPU * restrict c)\n'
+        '#define LIFT_ARG c\n'
+        '#endif\n'
+    )
     write_if_changed(os.path.join(OUT, "funcs_%s.h" % MOD),
-                     '#pragma once\n#include "x86.h"\n' + "".join("void f_%X(CPU *c);\n" % fa for fa in names))
+                     funcs_hdr + "".join("LIFT_FN void f_%X LIFT_SIG;\n" % fa for fa in names))
     # Bucket by address so that local changes only touch a few files.
     lo, hi = names[0], names[-1] + 1
     buckets = [[] for _ in range(FILES)]
@@ -1554,7 +1608,7 @@ def main():
         text += "".join("\n".join(good[fa][0]) + "\n\n" for fa in chunk)
         write_if_changed(os.path.join(OUT, "%s_%02d.c" % (MOD, k)), text)
     text = '#include "funcs_%s.h"\n#include "rt_table.h"\nconst FnEntry g_fn_table_%s[] = {\n' % (MOD, MOD)
-    text += "".join("    {0x%Xu, f_%X},\n" % (fa, fa) for fa in names)
+    text += "".join("    {0x%Xu, (GuestFn)(void *)f_%X},\n" % (fa, fa) for fa in names)
     text += "};\nconst unsigned g_fn_count_%s = %d;\n" % (MOD, len(names))
     write_if_changed(os.path.join(OUT, "%s_table.c" % MOD), text)
     json.dump({hex(k): v for k, v in failed.items()}, open(os.path.join(OUT, "%s_rejected.json" % MOD), "w"), indent=0)

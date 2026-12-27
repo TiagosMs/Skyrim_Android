@@ -83,4 +83,11 @@ extern "C" {
     return 0;
   }
 
+#ifdef LB_PGO_GEN
+  extern int __llvm_profile_write_file(void) __attribute__((weak));
+  __attribute__((visibility("default"))) int dxvk_pgo_flush(void) {
+    return __llvm_profile_write_file ? __llvm_profile_write_file() : -99;
+  }
+#endif
+
 }

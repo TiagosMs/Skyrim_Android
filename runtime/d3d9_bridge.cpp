@@ -25,29 +25,25 @@ bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
 #include <map>
 
 // ---------------------------------------------------------------- registry
+std::atomic<std::atomic<void *> *> g_com_obj_chunks[COM_OBJ_MAX_CHUNKS];
+
 namespace {
 struct IfaceInfo { const char *name = nullptr; uint32_t vtbl = 0; };
 IfaceInfo g_ifaces[64];
 std::recursive_mutex g_lock;
 std::unordered_map<void *, uint32_t> g_host_to_guest;
-// Lock-free 2-level chunk table: chunks are allocated once and never moved,
-// turning com_host() (called 2.4-4.8M times/sec at 60 FPS) into a single load.
-constexpr uint32_t OBJ_CHUNK_BITS = 12;
-constexpr uint32_t OBJ_CHUNK_SIZE = 1u << OBJ_CHUNK_BITS;
-constexpr uint32_t OBJ_MAX_CHUNKS = 128;
-std::atomic<std::atomic<void *> *> g_obj_chunks[OBJ_MAX_CHUNKS];
 uint32_t g_obj_next = 1;
 std::vector<uint32_t> g_free_ids;
 
 inline void obj_set_locked(uint32_t id, void *host) {
-    uint32_t ci = id >> OBJ_CHUNK_BITS;
-    if (ci >= OBJ_MAX_CHUNKS) rt_fatal("too many guest COM objects");
-    auto *chunk = g_obj_chunks[ci].load(std::memory_order_relaxed);
+    uint32_t ci = id >> COM_OBJ_CHUNK_BITS;
+    if (ci >= COM_OBJ_MAX_CHUNKS) rt_fatal("too many guest COM objects");
+    auto *chunk = g_com_obj_chunks[ci].load(std::memory_order_relaxed);
     if (!chunk) {
-        chunk = new std::atomic<void *>[OBJ_CHUNK_SIZE]();
-        g_obj_chunks[ci].store(chunk, std::memory_order_release);
+        chunk = new std::atomic<void *>[COM_OBJ_CHUNK_SIZE]();
+        g_com_obj_chunks[ci].store(chunk, std::memory_order_release);
     }
-    chunk[id & (OBJ_CHUNK_SIZE - 1)].store(host, std::memory_order_release);
+    chunk[id & (COM_OBJ_CHUNK_SIZE - 1)].store(host, std::memory_order_release);
 }
 }
 
@@ -60,16 +56,6 @@ void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
     }
     g_ifaces[iface].name = name;
     g_ifaces[iface].vtbl = vt;
-}
-
-void *com_host(uint32_t g) {
-    if (!g) return nullptr;
-    uint32_t id = M32(g + 4);
-    uint32_t ci = id >> OBJ_CHUNK_BITS;
-    if (__builtin_expect(ci >= OBJ_MAX_CHUNKS, 0)) rt_fatal("bad guest COM object %08x", g);
-    auto *chunk = g_obj_chunks[ci].load(std::memory_order_acquire);
-    if (__builtin_expect(!chunk, 0)) rt_fatal("bad guest COM object %08x", g);
-    return chunk[id & (OBJ_CHUNK_SIZE - 1)].load(std::memory_order_relaxed);
 }
 
 uint32_t com_wrap(void *host, int iface) {
@@ -396,11 +382,13 @@ static void configure_android_hwc(uint32_t bw, uint32_t bh) {
     // Hardware Composer (Qualcomm MDP/SDE) 0-ms upscaling: when game resolution matches display
     // aspect ratio within 2% and is smaller than physical panel, allocate swapchain at game
     // resolution so the GPU skips the fullscreen 1080p blit pass completely.
+    // Disabled when Qualcomm SGSR v1 shader upscaling is active (SGSR needs native 1080p swapchain).
+    const char *sgsrEnv = getenv("SKY_UPSCALE_SGSR");
     const char *hwcEnv = getenv("SKY_HWC_UPSCALE");
     int ww = 0, wh = 0;
     SDL_GetWindowSize(win, &ww, &wh);
-    if (hwcEnv && atoi(hwcEnv) != 0 && bw >= 320 && bh >= 240 && ww > 0 && wh > 0 &&
-        (int)bw < ww && (int)bh < wh) {
+    if (!(sgsrEnv && atoi(sgsrEnv) != 0) && hwcEnv && atoi(hwcEnv) != 0 &&
+        bw >= 320 && bh >= 240 && ww > 0 && wh > 0 && (int)bw < ww && (int)bh < wh) {
         int64_t diff = (int64_t)ww * (int64_t)bh - (int64_t)wh * (int64_t)bw;
         if (diff < 0) diff = -diff;
         if (diff * 50 <= (int64_t)ww * (int64_t)bh) {
@@ -617,12 +605,25 @@ void B_IDirect3DDevice9_UpdateSurface(CPU *c) {
 // Guest code cannot address host memory, so every lock hands the guest a
 // shadow copy in guest memory and copies it back on unlock.
 namespace {
+// Guest memory shadows for locked surfaces/buffers.
 struct Shadow { uint32_t guest; void *host; size_t size; DWORD flags; bool persist; pthread_t th; };
-// A resource can be locked several times at once (nested locks of buffer
-// ranges, or locks from several threads): every lock keeps its own shadow,
-// and an unlock ends the newest one taken by the same thread.
 std::map<std::pair<void *, uint32_t>, std::vector<Shadow>> g_shadows;
 std::mutex g_shadow_lock;
+
+/* Fast flat lock table avoids std::map + std::vector heap allocations on every Lock/Unlock. */
+constexpr int FAST_SHADOW_SLOTS = 32;
+struct FastShadow { void *obj; uint32_t sub; Shadow s; bool used; };
+FastShadow g_fast_shadows[FAST_SHADOW_SLOTS];
+
+static inline void shadow_push_locked(void *obj, uint32_t sub, const Shadow &s) {
+    for (int i = 0; i < FAST_SHADOW_SLOTS; i++) {
+        if (!g_fast_shadows[i].used) {
+            g_fast_shadows[i] = {obj, sub, s, true};
+            return;
+        }
+    }
+    g_shadows[{obj, sub}].push_back(s);
+}
 
 // System-memory textures keep one guest buffer for their whole life: games
 // (and Bink's frame buffers) keep writing through the pointer after unlock,
@@ -652,23 +653,44 @@ uint32_t shadow_begin(void *obj, uint32_t sub, void *hostbits, size_t size, DWOR
         if (!g) rt_fatal("out of guest memory for a %zu byte lock", size);
         if (!(flags & D3DLOCK_DISCARD)) memcpy(MEM + g, hostbits, size);
     }
-    g_shadows[{obj, sub}].push_back(Shadow{g, hostbits, size, flags, persist, pthread_self()});
+    shadow_push_locked(obj, sub, Shadow{g, hostbits, size, flags, persist, pthread_self()});
     return g;
 }
 
 bool shadow_end(void *obj, uint32_t sub) {
     Shadow s;
+    bool found = false;
     {
         std::lock_guard<std::mutex> l(g_shadow_lock);
-        auto it = g_shadows.find({obj, sub});
-        if (it == g_shadows.end() || it->second.empty()) return false;
-        auto &v = it->second;
-        size_t k = v.size() - 1;
-        for (size_t j = v.size(); j-- > 0;)
-            if (pthread_equal(v[j].th, pthread_self())) { k = j; break; }
-        s = v[k];
-        v.erase(v.begin() + k);
-        if (v.empty()) g_shadows.erase(it);
+        pthread_t self = pthread_self();
+        int fallback = -1;
+        for (int i = FAST_SHADOW_SLOTS - 1; i >= 0; i--) {
+            if (g_fast_shadows[i].used && g_fast_shadows[i].obj == obj && g_fast_shadows[i].sub == sub) {
+                if (pthread_equal(g_fast_shadows[i].s.th, self)) {
+                    s = g_fast_shadows[i].s;
+                    g_fast_shadows[i].used = false;
+                    found = true;
+                    break;
+                }
+                if (fallback < 0) fallback = i;
+            }
+        }
+        if (!found && fallback >= 0) {
+            s = g_fast_shadows[fallback].s;
+            g_fast_shadows[fallback].used = false;
+            found = true;
+        }
+        if (!found) {
+            auto it = g_shadows.find({obj, sub});
+            if (it == g_shadows.end() || it->second.empty()) return false;
+            auto &v = it->second;
+            size_t k = v.size() - 1;
+            for (size_t j = v.size(); j-- > 0;)
+                if (pthread_equal(v[j].th, self)) { k = j; break; }
+            s = v[k];
+            v.erase(v.begin() + k);
+            if (v.empty()) g_shadows.erase(it);
+        }
     }
     if (!(s.flags & D3DLOCK_READONLY)) memcpy(s.host, MEM + s.guest, s.size);
     if (!s.persist) gfree(s.guest);
@@ -679,7 +701,7 @@ bool shadow_end(void *obj, uint32_t sub) {
 // hands out the mirror at the locked offset and the unlock copies the locked
 // range back, so a NOOVERWRITE lock of a big range that writes only part of
 // it leaves the rest intact, without reading the (write-combined) mapping.
-std::map<void *, std::pair<uint32_t, uint32_t>> g_bufmirror;  // obj -> guest, size
+std::unordered_map<void *, std::pair<uint32_t, uint32_t>> g_bufmirror;  // obj -> guest, size
 
 uint32_t buffer_shadow(void *obj, uint32_t total, uint32_t off, void *hostbits, uint32_t size, DWORD flags) {
     std::lock_guard<std::mutex> l(g_shadow_lock);
@@ -694,7 +716,7 @@ uint32_t buffer_shadow(void *obj, uint32_t total, uint32_t off, void *hostbits, 
         it = g_bufmirror.insert_or_assign(obj, std::make_pair(g, total)).first;
     }
     uint32_t g = it->second.first + off;
-    g_shadows[{obj, 0}].push_back(Shadow{g, hostbits, size, flags, true, pthread_self()});
+    shadow_push_locked(obj, 0, Shadow{g, hostbits, size, flags, true, pthread_self()});
     return g;
 }
 }
@@ -704,8 +726,14 @@ void shadow_flush(void *obj) {
     std::vector<std::pair<const uint8_t *, std::function<void(const uint8_t *)>>> todo;
     {
         std::lock_guard<std::mutex> l(g_shadow_lock);
-        for (auto &kv : g_persist)
-            if (kv.first.first == obj && !g_shadows.count(kv.first)) todo.push_back({MEM + kv.second.guest, kv.second.upload});
+        for (auto &kv : g_persist) {
+            if (kv.first.first != obj) continue;
+            bool locked = g_shadows.count(kv.first) != 0;
+            for (int i = 0; !locked && i < FAST_SHADOW_SLOTS; i++)
+                if (g_fast_shadows[i].used && g_fast_shadows[i].obj == obj && g_fast_shadows[i].sub == kv.first.second)
+                    locked = true;
+            if (!locked) todo.push_back({MEM + kv.second.guest, kv.second.upload});
+        }
     }
     for (auto &t : todo) t.second(t.first);
 }

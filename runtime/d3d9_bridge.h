@@ -13,7 +13,21 @@ extern "C" {
 
 // Guest COM objects: { vtable, host id }, vtables are arrays of thunks.
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n);
-void *com_host(uint32_t guest);
+constexpr uint32_t COM_OBJ_CHUNK_BITS = 12;
+constexpr uint32_t COM_OBJ_CHUNK_SIZE = 1u << COM_OBJ_CHUNK_BITS;
+constexpr uint32_t COM_OBJ_MAX_CHUNKS = 128;
+extern std::atomic<std::atomic<void *> *> g_com_obj_chunks[COM_OBJ_MAX_CHUNKS];
+
+/* Inlined lock-free O(1) COM handle lookup (was #6 CPU hotspot across 10M+ D3D9 calls). */
+static inline void *com_host(uint32_t g) {
+    if (!g) return nullptr;
+    uint32_t id = M32(g + 4);
+    uint32_t ci = id >> COM_OBJ_CHUNK_BITS;
+    if (__builtin_expect(ci >= COM_OBJ_MAX_CHUNKS, 0)) rt_fatal("bad guest COM object %08x", g);
+    auto *chunk = g_com_obj_chunks[ci].load(std::memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) rt_fatal("bad guest COM object %08x", g);
+    return chunk[id & (COM_OBJ_CHUNK_SIZE - 1)].load(std::memory_order_relaxed);
+}
 uint32_t com_wrap(void *host, int iface);
 void com_QueryInterface(CPU *c);
 void com_AddRef(CPU *c);
@@ -30,7 +44,7 @@ extern int g_d3d_trace, g_bisect;
 bool d3d_skip_draw(void);
 void d3d_trace(CPU *c, const char *name, int nargs);
 
-/* Per-device shadow state cache: skips redundant Skyrim Set* COM/DXVK calls in ~3 ns. */
+/* Per-device shadow state cache: skips redundant Skyrim Set* & shader constant COM/DXVK calls in ~3 ns. */
 struct D3D9StateCache {
     std::atomic<uint32_t> gen{1};
     std::atomic<bool> recording{false};
@@ -51,6 +65,11 @@ struct D3D9StateCache {
     void *vdecl = nullptr;
     void *vs = nullptr;
     void *ps = nullptr;
+    /* Shader float constant shadow cache: avoids redundant DXVK invalidateBuffer + descriptor churn. */
+    uint32_t vs_cf_valid[8]{};
+    alignas(16) uint32_t vs_cf[256][4]{};
+    uint32_t ps_cf_valid[7]{};
+    alignas(16) uint32_t ps_cf[224][4]{};
 
     inline void invalidate() { gen.fetch_add(1, std::memory_order_release); }
     inline void bind_owner(IDirect3DDevice9 *d) {
@@ -74,9 +93,29 @@ struct D3D9StateCache {
             tex_valid = 0;
             stream_valid = 0;
             ptr_valid = 0;
+            memset(vs_cf_valid, 0, sizeof vs_cf_valid);
+            memset(ps_cf_valid, 0, sizeof ps_cf_valid);
             local_gen = g;
         }
         return true;
+    }
+
+    static inline bool cf_range_same(const uint32_t *valid, const uint32_t (*vals)[4],
+                                     uint32_t start, uint32_t count, const void *src) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t r = start + i;
+            if (!(valid[r >> 5] & (1u << (r & 31)))) return false;
+        }
+        return memcmp(&vals[start][0], src, (size_t)count * 16) == 0;
+    }
+
+    static inline void cf_range_store(uint32_t *valid, uint32_t (*vals)[4],
+                                      uint32_t start, uint32_t count, const void *src) {
+        memcpy(&vals[start][0], src, (size_t)count * 16);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t r = start + i;
+            valid[r >> 5] |= (1u << (r & 31));
+        }
     }
 };
 extern D3D9StateCache g_d3d9_sc;

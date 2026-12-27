@@ -708,7 +708,11 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         advancedContainer.setVisibility(View.GONE);
         advancedContainer.addView(LauncherUi.divider(this));
         addSwitch(advancedContainer, "adv_hwc", "Upscaling Hardware HWC (0 ms)",
-                "Usa compositor MDP do Snapdragon para escalar 720p -> 1080p sem custo de GPU", true, null);
+                "Usa compositor MDP do Snapdragon para escalar 720p -> 1080p sem custo de GPU", true,
+                val -> { if (val) setSwitch("adv_sgsr", false); refreshSummary(); });
+        addSwitch(advancedContainer, "adv_sgsr", "Qualcomm SGSR v1 (Upscaler Nitidez)",
+                "Shader edge-aware 1-pass (Adreno): nitidez próxima a 1080p rodando em 540p/720p (~0.4 ms)", false,
+                val -> { if (val) setSwitch("adv_hwc", false); refreshSummary(); });
         addSwitch(advancedContainer, "adv_r11g11b10f", "HDR Compacto R11G11B10F (Exp.)",
                 "Experimental: remove canal Alpha/Sign do HDR (ganho <1 FPS; pode causar rastro azul ao atacar)", false, null);
         addSwitch(advancedContainer, "adv_fp16", "Shaders FP16 (RelaxedPrecision)",
@@ -1061,6 +1065,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         setStepper("fps_limit", idx == 3 ? 3 : 2); // 40 FPS (3:1 @ 120 Hz) vs 30 FPS (4:1)
         setSwitch("vsync", false);
         setSwitch("adv_hwc", true);
+        setSwitch("adv_sgsr", false);
         setSwitch("adv_r11g11b10f", false);
         setSwitch("adv_fp16", true);
         setSwitch("gpu_turbo", true);
@@ -1678,7 +1683,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addHeroPill(mode[0] + "×" + mode[1], LauncherUi.COL_GOLD_HI, LauncherUi.COL_GOLD_DIM);
         int fl = FPS_LIMIT_V[Math.min(sel("fps_limit"), FPS_LIMIT_V.length - 1)];
         addHeroPill(fl > 0 ? fl + " FPS" : "Sem limite", LauncherUi.COL_OK, LauncherUi.COL_OK_BG);
-        if (chk("adv_hwc", true)) addHeroPill("HWC", LauncherUi.COL_INFO, LauncherUi.COL_INFO_BG);
+        if (chk("adv_sgsr", false)) addHeroPill("SGSR", LauncherUi.COL_INFO, LauncherUi.COL_INFO_BG);
+        else if (chk("adv_hwc", true)) addHeroPill("HWC", LauncherUi.COL_INFO, LauncherUi.COL_INFO_BG);
         if (chk("gpu_turbo", true)) addHeroPill("ADPF", LauncherUi.COL_INFO, LauncherUi.COL_INFO_BG);
         DriverManager.DriverInfo drv = selectedDriver();
         addHeroPill(drv == null ? "Adreno" : "Turnip", LauncherUi.COL_TEXT, LauncherUi.COL_SURFACE_ALT);
@@ -1824,14 +1830,15 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         String drvDesc = drv == null ? "Sistema (Adreno)" : drv.dropdownLabel();
         if (chk("gpu_turbo", true)) drvDesc += " · ADPF";
 
+        String upDesc = chk("adv_sgsr", false) ? "SGSR" : (chk("adv_hwc", true) ? "HWC" : "OFF");
         summaryText.setText(String.format(Locale.US,
                 "Vídeo: %d×%d (%s) · %s · Limite: %s · FOV %d°\n"
-                + "Vulkan: %s · HWC: %s · R11G11B10F: %s · FP16: %s\n"
+                + "Vulkan: %s · Upscale: %s · R11G11B10F: %s · FP16: %s\n"
                 + "Mods: %d/%d ativos · Plugins: %d/%d · Controle: %s",
                 mode[0], mode[1], ASPECTS[sel("aspect")], PRESETS[sel("preset")],
                 FPS_LIMITS[sel("fps_limit")], prefs.getInt("ini_fov", 80),
                 drvDesc,
-                chk("adv_hwc", true) ? "ON" : "OFF",
+                upDesc,
                 chk("adv_r11g11b10f", false) ? "ON" : "OFF",
                 chk("adv_fp16", true) ? "ON" : "OFF",
                 activePkgs, modPackages.size(), activeMods, plugins.size(), padDesc));

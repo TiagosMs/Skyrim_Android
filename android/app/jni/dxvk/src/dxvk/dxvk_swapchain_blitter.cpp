@@ -1,7 +1,9 @@
 #include "dxvk_swapchain_blitter.h"
+#include <cstdlib>
 
 #include <dxvk_present_frag.h>
 #include <dxvk_present_frag_blit.h>
+#include <dxvk_present_frag_sgsr.h>
 #include <dxvk_present_frag_ms.h>
 #include <dxvk_present_frag_ms_amd.h>
 #include <dxvk_present_vert.h>
@@ -10,6 +12,8 @@ namespace dxvk {
   
   DxvkSwapchainBlitter::DxvkSwapchainBlitter(const Rc<DxvkDevice>& device)
   : m_device(device) {
+    const char* sgsrEnv = std::getenv("SKY_UPSCALE_SGSR");
+    m_useSgsr = (sgsrEnv != nullptr && std::atoi(sgsrEnv) != 0);
     this->createSampler();
     this->createShaders();
   }
@@ -45,10 +49,13 @@ namespace dxvk {
     }
 
     bool sameSize = dstRect.extent == srcRect.extent;
+    bool isUpscale = dstRect.extent.width > srcRect.extent.width
+                  || dstRect.extent.height > srcRect.extent.height;
+    const Rc<DxvkShader>& blitFs = (m_useSgsr && isUpscale && m_fsSgsr != nullptr) ? m_fsSgsr : m_fsBlit;
     bool usedResolveImage = false;
 
     if (srcView->imageInfo().sampleCount == VK_SAMPLE_COUNT_1_BIT) {
-      this->draw(ctx, sameSize ? m_fsCopy : m_fsBlit,
+      this->draw(ctx, sameSize ? m_fsCopy : blitFs,
         dstView, dstRect, srcView, srcRect);
     } else if (sameSize) {
       this->draw(ctx, m_fsResolve,
@@ -60,7 +67,7 @@ namespace dxvk {
           this->createResolveImage(srcView->imageInfo());
 
       this->resolve(ctx, m_resolveView, srcView);
-      this->draw(ctx, m_fsBlit, dstView, dstRect, m_resolveView, srcRect);
+      this->draw(ctx, blitFs, dstView, dstRect, m_resolveView, srcRect);
 
       usedResolveImage = true;
     }
@@ -293,6 +300,7 @@ namespace dxvk {
   void DxvkSwapchainBlitter::createShaders() {
     const SpirvCodeBuffer vsCode(dxvk_present_vert);
     const SpirvCodeBuffer fsCodeBlit(dxvk_present_frag_blit);
+    const SpirvCodeBuffer fsCodeSgsr(dxvk_present_frag_sgsr);
     const SpirvCodeBuffer fsCodeCopy(dxvk_present_frag);
     const SpirvCodeBuffer fsCodeResolve(dxvk_present_frag_ms);
     const SpirvCodeBuffer fsCodeResolveAmd(dxvk_present_frag_ms_amd);
@@ -313,6 +321,15 @@ namespace dxvk {
       fsResourceSlots.data(),
       { 1u, 1u, 0u, sizeof(PresenterArgs) },
       fsCodeBlit);
+
+    if (m_useSgsr) {
+      m_fsSgsr = m_device->createShader(
+        VK_SHADER_STAGE_FRAGMENT_BIT,
+        fsResourceSlots.size(),
+        fsResourceSlots.data(),
+        { 1u, 1u, 0u, sizeof(PresenterArgs) },
+        fsCodeSgsr);
+    }
     
     m_fsCopy = m_device->createShader(
       VK_SHADER_STAGE_FRAGMENT_BIT,

@@ -8,6 +8,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef LB_PGO_GEN
+#include <dlfcn.h>
+#endif
 
 unsigned rt_module_count(unsigned m);
 
@@ -36,18 +39,19 @@ const char *rt_thunk_name(uint32_t a) {
     return NULL;
 }
 
-/* Small direct-mapped cache in front of the sorted function table. A slot
- * holds one pointer to an immutable table entry, read and written atomically:
- * a separate address and function pointer could be seen half updated by
- * another thread (a call to the wrong function). */
+/* 2-way set-associative 32K-entry cache in front of the sorted function table.
+ * Both ways share a 16-byte pair in one L2 cache line, eliminating conflict thrashing
+ * at polymorphic C++ virtual call sites. */
 #define CACHE_BITS 14
-static const FnEntry *g_cache[1 << CACHE_BITS];
+static const FnEntry *g_cache[1 << CACHE_BITS][2];
 
 static const FnEntry *lookup_entry(uint32_t a) {
     /* 94%+ of Skyrim functions are 16-byte aligned; multiplicative hash avoids collisions */
     unsigned h = ((a >> 4) * 2654435761u) >> (32 - CACHE_BITS);
-    const FnEntry *e = __atomic_load_n(&g_cache[h], __ATOMIC_RELAXED);
-    if (e && e->addr == a) return e;
+    const FnEntry *e0 = __atomic_load_n(&g_cache[h][0], __ATOMIC_RELAXED);
+    if (__builtin_expect(e0 && e0->addr == a, 1)) return e0;
+    const FnEntry *e1 = __atomic_load_n(&g_cache[h][1], __ATOMIC_RELAXED);
+    if (__builtin_expect(e1 && e1->addr == a, 1)) return e1;
     for (unsigned m = 0; m < g_nmodules; m++) {
         const FnEntry *t = g_modules[m].table;
         unsigned n = rt_module_count(m);
@@ -59,7 +63,8 @@ static const FnEntry *lookup_entry(uint32_t a) {
             else hi = mid;
         }
         if (lo < n && t[lo].addr == a) {
-            __atomic_store_n(&g_cache[h], &t[lo], __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cache[h][1], e0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cache[h][0], &t[lo], __ATOMIC_RELAXED);
             return &t[lo];
         }
     }
@@ -69,6 +74,15 @@ static GuestFn lookup(uint32_t a) {
     const FnEntry *e = lookup_entry(a);
     return e ? e->fn : NULL;
 }
+
+#if defined(__aarch64__) && defined(LB_REG_ABI)
+extern void rt_enter_lifted(CPU *c, uint8_t *mem, void (*fn)(void));
+static inline void invoke_lifted(CPU *c, GuestFn fn) {
+    rt_enter_lifted(c, MEM, (void (*)(void))fn);
+}
+#else
+static inline void invoke_lifted(CPU *c, GuestFn fn) { fn(c); }
+#endif
 
 /* Watchdog bookkeeping: 64-byte cache-line aligned per thread to eliminate cross-core false sharing. */
 #define WD_MAX 64
@@ -145,6 +159,15 @@ static void *wd_thread(void *arg) {
         if (report && (f == lastf || tick % 6 == 0)) {
             LOG("watchdog %ds: frames %d%s", tick * 5, f, f == lastf ? " (no new frames)" : "");
             if (tick % 6 == 0) { extern void prof_report(void), cpu_report(void); prof_report(); cpu_report(); }
+#ifdef LB_PGO_GEN
+            if (tick % 6 == 0 && f > 100) {
+                extern int __llvm_profile_write_file(void) __attribute__((weak));
+                int rc_main = __llvm_profile_write_file ? __llvm_profile_write_file() : -99;
+                int (*fn_dxvk)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "dxvk_pgo_flush");
+                int rc_dxvk = fn_dxvk ? fn_dxvk() : -99;
+                LOG("pgo: flushed profile data (main=%d, dxvk=%d, frames=%d)", rc_main, rc_dxvk, f);
+            }
+#endif
             for (int i = 0; i < n; i++)
             {
                 uint32_t e = g_wd[i].esi, ok = e >= 0x10000 && e < 0xFFFFFFF0u;
@@ -206,7 +229,7 @@ void rt_call(CPU *c, uint32_t t) {
         }
         rt_fatal("no recompiled code at %08x (return address %08x)", t, ret);
     }
-    fn(c);
+    invoke_lifted(c, fn);
 }
 
 /* Indirect call from recompiled code with a per-call-site cache: caches BOTH
@@ -225,7 +248,32 @@ void rt_call_ic(CPU *c, uint32_t t, const FnEntry **cache) {
         const FnEntry *e = lookup_entry(t);
         if (e) {
             __atomic_store_n(cache, e, __ATOMIC_RELAXED);
+            invoke_lifted(c, e->fn);
+            return;
+        }
+    }
+    rt_call(c, t);
+}
+
+/* 2-entry polymorphic inline cache miss handler (rotates c0 -> c1, installs new entry in c0). */
+void rt_call_ic2(CPU *c, uint32_t t, const FnEntry **c0, const FnEntry **c1) {
+    if (t >= GUEST_THUNK_BASE) {
+        uint32_t i = (t - GUEST_THUNK_BASE) / 4;
+        if (i < __atomic_load_n(&g_nthunks, __ATOMIC_ACQUIRE) && g_thunk_entries[i].fn) {
+            const FnEntry *e = &g_thunk_entries[i];
+            const FnEntry *prev = __atomic_load_n(c0, __ATOMIC_RELAXED);
+            if (prev && prev != e) __atomic_store_n(c1, prev, __ATOMIC_RELAXED);
+            __atomic_store_n(c0, e, __ATOMIC_RELAXED);
             e->fn(c);
+            return;
+        }
+    } else {
+        const FnEntry *e = lookup_entry(t);
+        if (e) {
+            const FnEntry *prev = __atomic_load_n(c0, __ATOMIC_RELAXED);
+            if (prev && prev != e) __atomic_store_n(c1, prev, __ATOMIC_RELAXED);
+            __atomic_store_n(c0, e, __ATOMIC_RELAXED);
+            invoke_lifted(c, e->fn);
             return;
         }
     }

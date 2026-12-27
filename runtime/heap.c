@@ -14,12 +14,22 @@
 #define MINBLK 32u
 #define NBINS 48
 #define F_USED 1u
+#define F_CACHED 2u
+#define TC_MAX_CLASS 32  /* up to 512 bytes (32 * 16) */
+#define TC_MAX_COUNT 24  /* max cached blocks per size class per thread */
 
 static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_top = GUEST_HEAP_BASE + 8; /* first block header; payload 16-aligned */
 static uint32_t g_last_block = 0;
 static uint32_t g_bins[NBINS];
 static uint64_t g_bin_mask;
+
+/* Lock-free per-thread small-block slab cache: eliminates global g_heap_lock contention. */
+typedef struct {
+    uint32_t head[TC_MAX_CLASS + 1];
+    uint8_t count[TC_MAX_CLASS + 1];
+} ThreadHeapCache;
+static __thread ThreadHeapCache t_hcache;
 
 #define BSIZE(b) (M32((b) + 4) & ~15u)
 #define BUSED(b) (M32((b) + 4) & F_USED)
@@ -65,6 +75,16 @@ uint32_t gmalloc(uint32_t n) {
     uint32_t need = (n + HDR + 15) & ~15u;
     if (need < MINBLK) need = MINBLK;
     if (n > 0x7FFFFFFF) return 0;
+    if (need <= 512u) {
+        uint32_t cls = need >> 4;
+        uint32_t b = t_hcache.head[cls];
+        if (__builtin_expect(b != 0, 1)) {
+            t_hcache.head[cls] = NEXTF(b);
+            t_hcache.count[cls]--;
+            M32(b + 4) &= ~F_CACHED;
+            return b + HDR;
+        }
+    }
     pthread_mutex_lock(&g_heap_lock);
     int k0 = bin_of(need);
     uint64_t avail = g_bin_mask & (~0ull << k0);
@@ -105,8 +125,24 @@ uint32_t gmalloc(uint32_t n) {
 
 void gfree(uint32_t p) {
     if (!p) return;
-    pthread_mutex_lock(&g_heap_lock);
     uint32_t b = p - HDR;
+    uint32_t hdr = M32(b + 4);
+    uint32_t sz0 = hdr & ~15u;
+    if (__builtin_expect((hdr & (F_USED | F_CACHED)) == F_USED && sz0 <= 512u, 1)) {
+        uint32_t cls = sz0 >> 4;
+        if (t_hcache.count[cls] < TC_MAX_COUNT) {
+            M32(b + 4) = hdr | F_CACHED;
+            NEXTF(b) = t_hcache.head[cls];
+            t_hcache.head[cls] = b;
+            t_hcache.count[cls]++;
+            return;
+        }
+    }
+    if (hdr & F_CACHED) {
+        LOG("double free of %08x (cached)", p);
+        return;
+    }
+    pthread_mutex_lock(&g_heap_lock);
     if (!BUSED(b)) {
         pthread_mutex_unlock(&g_heap_lock);
         LOG("double free of %08x", p);

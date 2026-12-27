@@ -125,7 +125,7 @@ extern "C" void rt_adpf_report_frame(int target_fps) {
     int64_t now = mono_ns();
     int64_t want_ns = (target_fps > 0 && target_fps <= 240)
         ? (1000000000LL / target_fps)
-        : 33333333LL;
+        : 8333333LL; /* unlocked FPS -> 120 Hz budget so ADPF boosts Prime + Big clocks */
     if (!g_adpf_tried) {
         g_adpf_tried = true;
         void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);

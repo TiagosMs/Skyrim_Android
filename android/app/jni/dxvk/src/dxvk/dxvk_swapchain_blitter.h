@@ -73,8 +73,10 @@ namespace dxvk {
 
     Rc<DxvkShader>      m_fsCopy;
     Rc<DxvkShader>      m_fsBlit;
+    Rc<DxvkShader>      m_fsSgsr;
     Rc<DxvkShader>      m_fsResolve;
     Rc<DxvkShader>      m_vs;
+    bool                m_useSgsr = false;
 
     Rc<DxvkImage>       m_gammaImage;
     Rc<DxvkImageView>   m_gammaView;
