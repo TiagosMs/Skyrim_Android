@@ -1,3 +1,4 @@
+#include <chrono>
 #include "dxvk_device.h"
 #include "dxvk_pipemanager.h"
 #include "dxvk_state_cache.h"
@@ -310,6 +311,16 @@ namespace dxvk {
 
     if (workerLock)
       m_workerCond.notify_all();
+  }
+
+
+  void DxvkStateCache::queueAsyncGraphicsPipeline(
+          DxvkGraphicsPipeline*           pipeline,
+    const DxvkGraphicsPipelineStateInfo&  state,
+    const DxvkRenderPass*                 renderPass) {
+    std::unique_lock<dxvk::mutex> lock(m_workerLock);
+    m_asyncQueue.push({ pipeline, state, renderPass });
+    m_workerCond.notify_one();
   }
 
 
@@ -935,35 +946,49 @@ namespace dxvk {
   void DxvkStateCache::workerFunc() {
     env::setThreadName("dxvk-shader");
 #ifdef __ANDROID__
-    setpriority(PRIO_PROCESS, 0, 19);
+    setpriority(PRIO_PROCESS, 0, 10);
     if (auto pinBg = reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT, "rt_pin_background_thread")))
       pinBg();
 #endif
 
     while (!m_stopThreads.load()) {
+      bool isAsync = false;
+      AsyncItem asyncItem;
       WorkerItem item;
 
       { std::unique_lock<dxvk::mutex> lock(m_workerLock);
 
-        if (m_workerQueue.empty()) {
+        if (m_asyncQueue.empty() && m_workerQueue.empty()) {
           m_workerBusy -= 1;
           m_workerCond.wait(lock, [this] () {
-            return m_workerQueue.size()
+            return !m_asyncQueue.empty()
+                || !m_workerQueue.empty()
                 || m_stopThreads.load();
           });
 
-          if (!m_workerQueue.empty())
+          if (!m_asyncQueue.empty() || !m_workerQueue.empty())
             m_workerBusy += 1;
         }
 
-        if (m_workerQueue.empty())
+        if (m_stopThreads.load())
           break;
-        
-        item = m_workerQueue.front();
-        m_workerQueue.pop();
+
+        if (!m_asyncQueue.empty()) {
+          asyncItem = std::move(m_asyncQueue.front());
+          m_asyncQueue.pop();
+          isAsync = true;
+        } else if (!m_workerQueue.empty()) {
+          item = m_workerQueue.front();
+          m_workerQueue.pop();
+        } else {
+          break;
+        }
       }
 
-      compilePipelines(item);
+      if (isAsync)
+        asyncItem.pipeline->compilePipeline(asyncItem.state, asyncItem.renderPass, true);
+      else
+        compilePipelines(item);
     }
   }
 
@@ -977,31 +1002,48 @@ namespace dxvk {
 #endif
 
     std::ofstream file;
+    uint32_t savedPipelines = m_pipeManager->getPipelineCount().numGraphicsPipelines;
+    auto lastCacheSave = dxvk::high_resolution_clock::now();
 
     while (!m_stopThreads.load()) {
       DxvkStateCacheEntry entry;
+      bool hasEntry = false;
 
       { std::unique_lock<dxvk::mutex> lock(m_writerLock);
 
-        m_writerCond.wait(lock, [this] () {
-          return m_writerQueue.size()
+        m_writerCond.wait_for(lock, std::chrono::seconds(20), [this] () {
+          return !m_writerQueue.empty()
               || m_stopThreads.load();
         });
 
-        if (m_writerQueue.size() == 0)
-          break;
-
-        entry = m_writerQueue.front();
-        m_writerQueue.pop();
+        if (!m_writerQueue.empty()) {
+          entry = m_writerQueue.front();
+          m_writerQueue.pop();
+          hasEntry = true;
+        }
       }
 
-      if (!file) {
-        file = std::ofstream(getCacheFileName().c_str(),
-          std::ios_base::binary |
-          std::ios_base::app);
+      if (hasEntry) {
+        if (!file) {
+          file = std::ofstream(getCacheFileName().c_str(),
+            std::ios_base::binary |
+            std::ios_base::app);
+        }
+        writeCacheEntry(file, entry);
       }
 
-      writeCacheEntry(file, entry);
+#ifdef __ANDROID__
+      auto now = dxvk::high_resolution_clock::now();
+      uint32_t curPipelines = m_pipeManager->getPipelineCount().numGraphicsPipelines;
+      if (curPipelines > savedPipelines &&
+          std::chrono::duration_cast<std::chrono::seconds>(now - lastCacheSave).count() >= 20) {
+        if (file)
+          file.flush();
+        m_pipeManager->savePipelineCache();
+        savedPipelines = curPipelines;
+        lastCacheSave = now;
+      }
+#endif
     }
   }
 

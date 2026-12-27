@@ -7,7 +7,7 @@ namespace dxvk {
 #ifdef __ANDROID__
     enableOpenVR          = false;
     enableOpenXR          = false;
-    numCompilerThreads    = config.getOption<int32_t> ("dxvk.numCompilerThreads",     2);
+    numCompilerThreads    = config.getOption<int32_t> ("dxvk.numCompilerThreads",     3);
 #else
     enableOpenVR          = config.getOption<bool>    ("dxvk.enableOpenVR",           true);
     enableOpenXR          = config.getOption<bool>    ("dxvk.enableOpenXR",           true);

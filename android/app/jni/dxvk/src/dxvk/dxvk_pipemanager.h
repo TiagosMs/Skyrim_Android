@@ -94,12 +94,28 @@ namespace dxvk {
      * \brief Stops async compiler threads
      */
     void stopWorkerThreads() const;
+
+    /**
+     * \brief Checks whether async on-demand pipeline compilation is enabled
+     */
+    bool isAsync() const {
+      return m_async;
+    }
+
+    /**
+     * \brief Flushes Vulkan binary pipeline cache to disk
+     */
+    void savePipelineCache() const {
+      if (m_cache != nullptr)
+        m_cache->saveToDisk();
+    }
     
   private:
     
     const DxvkDevice*         m_device;
     Rc<DxvkPipelineCache>     m_cache;
     Rc<DxvkStateCache>        m_stateCache;
+    bool                      m_async = false;
 
     std::atomic<uint32_t>     m_numComputePipelines  = { 0 };
     std::atomic<uint32_t>     m_numGraphicsPipelines = { 0 };

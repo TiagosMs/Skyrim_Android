@@ -62,7 +62,8 @@ namespace dxvk {
 
   VkPipeline DxvkGraphicsPipeline::getPipelineHandle(
     const DxvkGraphicsPipelineStateInfo& state,
-    const DxvkRenderPass*                renderPass) {
+    const DxvkRenderPass*                renderPass,
+          bool                           async) {
     DxvkGraphicsPipelineInstance* instance = nullptr;
 
     { std::lock_guard<sync::Spinlock> lock(m_mutex);
@@ -71,12 +72,41 @@ namespace dxvk {
       
       if (instance)
         return instance->pipeline();
-      
-      instance = this->createInstance(state, renderPass);
+
+      if (async && m_pipeMgr->isAsync()) {
+        for (const auto& p : m_pending) {
+          if (p.renderPass == renderPass && p.state == state)
+            return VK_NULL_HANDLE;
+        }
+        if (!this->validatePipelineState(state))
+          return VK_NULL_HANDLE;
+        m_pending.push_back({ state, renderPass });
+      }
     }
-    
-    if (!instance)
+
+    if (async && m_pipeMgr->isAsync()) {
+      m_pipeMgr->m_stateCache->queueAsyncGraphicsPipeline(this, state, renderPass);
       return VK_NULL_HANDLE;
+    }
+
+    if (!this->validatePipelineState(state))
+      return VK_NULL_HANDLE;
+
+    // Compile completely outside m_mutex so other threads never spin on vkCreateGraphicsPipelines.
+    VkPipeline newHandle = this->createPipeline(state, renderPass);
+    if (!newHandle)
+      return VK_NULL_HANDLE;
+
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      instance = this->findInstance(state, renderPass);
+      if (!instance) {
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+        instance = &m_pipelines.emplace_back(state, renderPass, newHandle);
+      } else {
+        this->destroyPipeline(newHandle);
+      }
+      this->erasePending(state, renderPass);
+    }
 
     this->writePipelineStateToCache(state, renderPass->format());
     return instance->pipeline();
@@ -85,11 +115,51 @@ namespace dxvk {
 
   void DxvkGraphicsPipeline::compilePipeline(
     const DxvkGraphicsPipelineStateInfo& state,
-    const DxvkRenderPass*                renderPass) {
-    std::lock_guard<sync::Spinlock> lock(m_mutex);
+    const DxvkRenderPass*                renderPass,
+          bool                           writeToCache) {
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      if (this->findInstance(state, renderPass)) {
+        this->erasePending(state, renderPass);
+        return;
+      }
+    }
 
-    if (!this->findInstance(state, renderPass))
-      this->createInstance(state, renderPass);
+    if (!this->validatePipelineState(state)) {
+      std::lock_guard<sync::Spinlock> lock(m_mutex);
+      this->erasePending(state, renderPass);
+      return;
+    }
+
+    // Lock-free vkCreateGraphicsPipelines eliminates 17B-spin Spinlock stalls on the CS render thread.
+    VkPipeline newHandle = this->createPipeline(state, renderPass);
+
+    bool inserted = false;
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      if (newHandle && !this->findInstance(state, renderPass)) {
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+        m_pipelines.emplace_back(state, renderPass, newHandle);
+        inserted = true;
+      } else if (newHandle) {
+        this->destroyPipeline(newHandle);
+      }
+      this->erasePending(state, renderPass);
+    }
+
+    if (inserted && writeToCache)
+      this->writePipelineStateToCache(state, renderPass->format());
+  }
+
+
+  void DxvkGraphicsPipeline::erasePending(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    for (size_t i = 0; i < m_pending.size(); i++) {
+      if (m_pending[i].renderPass == renderPass && m_pending[i].state == state) {
+        m_pending[i] = m_pending.back();
+        m_pending.pop_back();
+        return;
+      }
+    }
   }
 
 

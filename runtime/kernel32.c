@@ -247,7 +247,7 @@ static pthread_once_t g_cpu_once = PTHREAD_ONCE_INIT;
 static int g_guest_cpu = -1;     /* singlecore.txt override, else -1 */
 static int g_prime_cpu = -1;     /* lone prime core (e.g. SD865 cpu7), else -1 */
 static int g_fast_set, g_has_big, g_has_little;
-static cpu_set_t g_fast, g_big, g_little;
+static cpu_set_t g_fast, g_big, g_little, g_all;
 static __thread int t_thread_slot = -1;
 
 static void init_cpu_topology(void) {
@@ -278,8 +278,9 @@ static void init_cpu_topology(void) {
         else if (khz[i] > second) second = khz[i];
     }
     long cut = ntop >= 2 || second <= 0 ? best : second;
-    CPU_ZERO(&g_fast); CPU_ZERO(&g_big); CPU_ZERO(&g_little);
+    CPU_ZERO(&g_fast); CPU_ZERO(&g_big); CPU_ZERO(&g_little); CPU_ZERO(&g_all);
     for (int i = 0; i < ncpu; i++) {
+        if (khz[i] > 0) CPU_SET(i, &g_all);
         if (khz[i] > 0 && khz[i] >= cut) {
             CPU_SET(i, &g_fast);
             nfast++;
@@ -316,19 +317,19 @@ static void pin_guest_slot(int slot) {
         CPU_SET(g_guest_cpu, &set);
         sched_setaffinity(0, sizeof set, &set);
     } else if (g_fast_set) {
-        if (slot == 0 && g_prime_cpu >= 0) {
+        if (slot == 0) {
             /* Main/render thread: pin to fast cluster (Big+Prime, e.g. cpu4-7) at high
              * priority (-8). Never pin solely to Prime cpu7 because Qualcomm core_ctl
-             * keeps cpu7 isolated at boot and silently resets isolated-only masks to 0-7.
-             * With workers & DXVK CS on Gold (cpu4-6), WALT promotes Main onto Prime cpu7
-             * whenever load rises while guaranteeing Main never drifts to Little cores. */
+             * keeps cpu7 isolated at boot and silently resets isolated-only masks to 0-7. */
             sched_setaffinity(0, sizeof g_fast, &g_fast);
             setpriority(PRIO_PROCESS, 0, -8);
-        } else if (slot > 0 && g_has_big) {
-            /* Keep game worker threads on Gold cores (cpu4-6) so they never preempt
-             * the Main/render thread on Prime cpu7. */
-            if (sched_setaffinity(0, sizeof g_big, &g_big) != 0)
-                sched_setaffinity(0, sizeof g_fast, &g_fast);
+        } else if (slot > 0) {
+            /* Skyrim background worker/streaming/Havok threads: explicitly clear parent's
+             * fast-only mask to all CPUs (0-7). At 30 FPS Qualcomm core_ctl isolates cpu4
+             * & cpu7 leaving only 2 active big cores; letting workers spill onto the 4
+             * idle Little cores eliminates >90k involuntary preemptions of Main & DXVK CS. */
+            sched_setaffinity(0, sizeof g_all, &g_all);
+            setpriority(PRIO_PROCESS, 0, 0);
         } else {
             sched_setaffinity(0, sizeof g_fast, &g_fast);
         }
@@ -340,8 +341,8 @@ static void pin_guest_slot(int slot) {
 
 static void pin_guest_thread(void) { pin_guest_slot(t_thread_slot); }
 
-/* Render-critical host threads (DXVK CS/Submit/Turnip): dedicate Gold cores (cpu4-6)
- * so DXVK CS doesn't fight Main on Prime cpu7, falling back to g_fast if needed. */
+/* Render-critical host threads (DXVK CS/Submit/Turnip): pin to fast cluster (cpu4-7)
+ * at elevated priority (-4) so command recording/submission is never starved. */
 void rt_host_affinity_begin(void) {
 #ifdef __ANDROID__
     pthread_once(&g_cpu_once, init_cpu_topology);
@@ -353,8 +354,8 @@ void rt_host_affinity_begin(void) {
             if (i != g_guest_cpu || n == 1) CPU_SET(i, &set);
         sched_setaffinity(0, sizeof set, &set);
     } else if (g_fast_set) {
-        if (!g_has_big || sched_setaffinity(0, sizeof g_big, &g_big) != 0)
-            sched_setaffinity(0, sizeof g_fast, &g_fast);
+        sched_setaffinity(0, sizeof g_fast, &g_fast);
+        setpriority(PRIO_PROCESS, 0, -4);
     }
 #endif
 }
@@ -546,10 +547,16 @@ SHIM(GetProcessAffinityMask) {
     RET(1, 3);
 }
 SHIM(SetThreadExecutionState) { RET(0x80000000u, 1); }
+static inline void rt_sleep_ms(uint32_t ms) {
+    if (ms == 0) { sched_yield(); return; }
+    struct timespec ts;
+    uint64_t ns = (ms == 1) ? 700000ull : (uint64_t)ms * 1000000ull;
+    ts.tv_sec = (time_t)(ns / 1000000000ull);
+    ts.tv_nsec = (long)(ns % 1000000000ull);
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+}
 SHIM(Sleep) {
-    uint32_t ms = ARG(0);
-    if (ms == 0) sched_yield();
-    else usleep(ms * 1000);
+    rt_sleep_ms(ARG(0));
     RET(0, 1);
 }
 
@@ -1667,7 +1674,7 @@ SHIM(SleepEx) {
     uint32_t ms = ARG(0), alertable = ARG(1);
     if (alertable && run_apcs(c)) RET(0xC0, 2);  /* WAIT_IO_COMPLETION */
     if (ms == 0xFFFFFFFFu) ms = 1;  /* nothing else can queue an APC for us */
-    if (ms == 0) sched_yield(); else usleep(ms * 1000u);
+    rt_sleep_ms(ms);
     RET(0, 2);
 }
 

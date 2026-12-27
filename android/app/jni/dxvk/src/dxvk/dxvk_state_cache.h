@@ -72,6 +72,17 @@ namespace dxvk {
       const Rc<DxvkShader>&                 shader);
 
     /**
+     * \brief Queues an on-demand graphics pipeline for async compilation
+     *
+     * Compiled with priority ahead of startup state-cache prewarming on
+     * background compiler threads so draw calls never stall the CS thread.
+     */
+    void queueAsyncGraphicsPipeline(
+            DxvkGraphicsPipeline*           pipeline,
+      const DxvkGraphicsPipelineStateInfo&  state,
+      const DxvkRenderPass*                 renderPass);
+
+    /**
      * \brief Explicitly stops worker threads
      */
     void stopWorkerThreads();
@@ -91,6 +102,12 @@ namespace dxvk {
     struct WorkerItem {
       DxvkGraphicsPipelineShaders gp;
       DxvkComputePipelineShaders  cp;
+    };
+
+    struct AsyncItem {
+      DxvkGraphicsPipeline*         pipeline;
+      DxvkGraphicsPipelineStateInfo state;
+      const DxvkRenderPass*         renderPass;
     };
 
     DxvkPipelineManager*              m_pipeManager;
@@ -115,6 +132,7 @@ namespace dxvk {
 
     dxvk::mutex                       m_workerLock;
     dxvk::condition_variable          m_workerCond;
+    std::queue<AsyncItem>             m_asyncQueue;
     std::queue<WorkerItem>            m_workerQueue;
     std::atomic<uint32_t>             m_workerBusy;
     std::vector<dxvk::thread>         m_workerThreads;

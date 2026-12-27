@@ -13,6 +13,15 @@ namespace dxvk {
     
     if (useStateCache != "0" && device->config().enableStateCache)
       m_stateCache = new DxvkStateCache(device, this, passManager);
+
+#ifdef __ANDROID__
+    std::string useAsync = env::getEnvVar("DXVK_ASYNC");
+    m_async = (useAsync != "0") && (m_stateCache != nullptr);
+#else
+    m_async = (env::getEnvVar("DXVK_ASYNC") == "1") && (m_stateCache != nullptr);
+#endif
+    if (m_async)
+      Logger::info("DXVK: Async graphics pipeline compilation enabled");
   }
   
   

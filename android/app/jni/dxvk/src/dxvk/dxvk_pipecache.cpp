@@ -3,9 +3,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <vector>
 
 namespace dxvk {
+
+  static std::mutex g_pipeCacheLock;
+  static DxvkPipelineCache* g_activePipeCache = nullptr;
 
   static std::string pipelineCacheFile() {
     const char* dir = std::getenv("SKYRIM_PIPELINE_CACHE_DIR");
@@ -50,11 +54,15 @@ namespace dxvk {
           &info, nullptr, &m_handle) != VK_SUCCESS)
         throw DxvkError("DxvkPipelineCache: Failed to create cache");
     }
+
+    std::lock_guard<std::mutex> lock(g_pipeCacheLock);
+    g_activePipeCache = this;
   }
 
 
   void DxvkPipelineCache::saveToDisk() const {
 #ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(g_pipeCacheLock);
     std::string path = pipelineCacheFile();
     if (path.empty() || !m_handle) return;
     size_t sz = 0;
@@ -76,8 +84,23 @@ namespace dxvk {
 
   DxvkPipelineCache::~DxvkPipelineCache() {
     saveToDisk();
+    {
+      std::lock_guard<std::mutex> lock(g_pipeCacheLock);
+      if (g_activePipeCache == this)
+        g_activePipeCache = nullptr;
+    }
     m_vkd->vkDestroyPipelineCache(
       m_vkd->device(), m_handle, nullptr);
   }
 
+}
+
+extern "C" __attribute__((visibility("default"))) void dxvk_save_pipeline_cache(void) {
+  dxvk::DxvkPipelineCache* cache = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(dxvk::g_pipeCacheLock);
+    cache = dxvk::g_activePipeCache;
+  }
+  if (cache)
+    cache->saveToDisk();
 }

@@ -52,7 +52,11 @@ namespace dxvk::sync {
     Spinlock& operator = (const Spinlock&) = delete;
     
     void lock() {
+#ifdef __ANDROID__
+      spin(24, [this] { return try_lock(); });
+#else
       spin(200, [this] { return try_lock(); });
+#endif
     }
     
     void unlock() {

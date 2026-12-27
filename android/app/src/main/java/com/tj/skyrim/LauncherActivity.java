@@ -2538,6 +2538,15 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             put(ini, "General", "bUseThreadedMeshes", "1");
             put(ini, "General", "bUseThreadedTextures", "1");
             put(ini, "General", "bUseThreadedLOD", "1");
+            put(ini, "General", "bPreemptivelyUnloadCells", "0");
+            put(ini, "General", "uExterior Cell Buffer", "36");
+            put(ini, "General", "uInterior Cell Buffer", "6");
+            put(ini, "BackgroundLoad", "bBackgroundLoadLipFiles", "1");
+            put(ini, "BackgroundLoad", "bLoadBackgroundFaceGen", "1");
+            put(ini, "BackgroundLoad", "bUseMultiThreadedFaceGen", "1");
+            put(ini, "BackgroundLoad", "bUseMultiThreadedTrees", "1");
+            put(ini, "BackgroundLoad", "bBackgroundCellLoads", "1");
+            put(ini, "BackgroundLoad", "bSelectivePurgeUnusedOnFastTravel", "1");
             put(ini, "Display", "iPresentInterval", chk("vsync", false) ? "1" : "0");
             put(ini, "Grass", "iMinGrassSize", Integer.toString(prefs.getInt("ini_grass", 65)));
             if (perf) {
@@ -2545,7 +2554,6 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                 put(ini, "Display", "bRenderSkinnedTrees", "0");
                 put(ini, "Trees", "bRenderSkinnedTrees", "0");
                 put(ini, "Trees", "uiMaxSkinnedTreesToRender", "0");
-                put(ini, "Display", "fUpdateBudget", "0.0");
             }
             writeIni(target, ini);
         } catch (Exception ignored) {

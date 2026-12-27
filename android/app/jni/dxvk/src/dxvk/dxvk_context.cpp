@@ -4251,8 +4251,10 @@ namespace dxvk {
       ? DxvkContextFlag::GpDynamicStencilRef
       : DxvkContextFlag::GpDirtyStencilRef);
     
-    // Retrieve and bind actual Vulkan pipeline handle
-    m_gpActivePipeline = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state, m_state.om.framebuffer->getRenderPass());
+    // Retrieve and bind actual Vulkan pipeline handle (async on-demand compilation avoids shader stutter)
+    bool allowAsync = !m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback);
+    m_gpActivePipeline = m_state.gp.pipeline->getPipelineHandle(
+      m_state.gp.state, m_state.om.framebuffer->getRenderPass(), allowAsync);
 
     if (unlikely(!m_gpActivePipeline))
       return false;

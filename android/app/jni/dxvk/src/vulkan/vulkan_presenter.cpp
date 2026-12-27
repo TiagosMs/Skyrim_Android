@@ -91,6 +91,13 @@ namespace dxvk::vk {
       return VK_ERROR_OUT_OF_DATE_KHR;
     PresenterSync sync = m_semaphores.at(m_frameIndex);
 
+    bool vsync = m_info.presentMode == VK_PRESENT_MODE_FIFO_KHR
+              || m_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+
+    // Pace BEFORE vkQueuePresentKHR so frames are delivered to SurfaceFlinger on an exact
+    // metronome (e.g. 33.33ms at 30 FPS) while the GPU finishes rendering in parallel.
+    m_fpsLimiter.delay(vsync);
+
     VkPresentInfoKHR info;
     info.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     info.pNext              = nullptr;
@@ -117,10 +124,6 @@ namespace dxvk::vk {
       m_swapchain, std::numeric_limits<uint64_t>::max(),
       sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
 
-    bool vsync = m_info.presentMode == VK_PRESENT_MODE_FIFO_KHR
-              || m_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-
-    m_fpsLimiter.delay(vsync);
     return status;
   }
 

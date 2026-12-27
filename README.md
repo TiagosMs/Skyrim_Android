@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.25%20APEX-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.26%20APEX-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
 [![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
 [![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
 [![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
@@ -28,7 +28,7 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 
 ---
 
-## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.25 APEX`)
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.26 APEX`)
 
 ### 1. Recompilador Estático, ABI ARM64 & Compilação (`v0.23` – `v0.25 APEX`)
 - **ABI ARM64 de Registradores Fixos + Locais SSA (`reg_abi_arm64.S`, `lift_prelude.h`)**:
@@ -46,7 +46,10 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
   - Compilação direcionada para **ARMv8.2-A** (`-march=armv8.2-a+crc+lse+rcpc+dotprod+fp16 -mtune=cortex-a77`), `-fno-plt`, `-fvisibility=hidden`, `--gc-sections`, `--icf=safe`, `--pack-dyn-relocs=android+relr` e `-Oz` nos módulos frios (`d3dx9`, `bink`, `x3da`).
   - Pipeline completo de **PGO real no dispositivo** (`-PlbPgoGen=ON` → captura em Whiterun 3D com **101.495 funções** e **323,6 bilhões** de execuções em `libmain.so` + `libdxvk_d3d9.so` → build final `-PlbThinLto=ON -PlbPgoUse=...` com layout de blocos **ExtTSP**).
 
-### 2. Pipeline Gráfico, DXVK & Qualcomm SGSR v1 (`v0.21` – `v0.25 APEX`)
+### 2. Pipeline Gráfico, DXVK-Async & Qualcomm SGSR v1 (`v0.21` – `v0.26 APEX`)
+- **DXVK-Async (Zero Shader Stutter)**: compilação assíncrona sob demanda de pipelines gráficos nos 3 compiler threads (núcleos Little) e `vkCreateGraphicsPipelines()` totalmente **lock-free** (eliminando contenção no spinlock da thread de render).
+- **Persistência Automática do `VkPipelineCache`**: gravação periódica em background (a cada 20s) + flush no `onPause` do Android (`dxvk_save_pipeline_cache`), evitando recompilar shaders do zero ao reabrir o jogo.
+- **Metrônomo Pré-Present (Frame Pacing 30/40/60 FPS)**: limitador (`FpsLimiter::delay`) executado **antes** de `vkQueuePresentKHR` com compensação simétrica de desvio, entregando frames em ritmo exato de `33,33 ms` (alinhado 4:1 a telas 120 Hz) enquanto a GPU renderiza em paralelo.
 - **Qualcomm SGSR v1 (1-Pass Spatial Upscaler)**: shader SPIR-V nativo integrado ao `DxvkSwapchainBlitter` (`dxvk_present_frag_sgsr.frag`), fazendo upscale edge-directed de `540p`/`720p` → `1080p` em 1 única passagem na GPU com custo ~0 FPS e nitidez muito superior ao bilinear.
 - **Hardware Composer (HWC) Upscaling**: redimensionamento de backbuffer via `ANativeWindow_setBuffersGeometry`, delegando a escala ao DPU do display com zero custo de GPU.
 - **D3D9 Bridge Otimizada (`runtime/d3d9_bridge.*`)**:
@@ -66,10 +69,11 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 ### 3. Runtime, Memória, Despacho & Afinidade 1+3+4 (`v0.21` – `v0.25 APEX`)
 - **Despacho Polimórfico**: cache global atualizado para **32K entradas 2-way set-associative** + **inline cache polimórfico de 2 entradas (`CALL_IC2`)** por call-site indireto para chamadas virtuais C++.
 - **Alocador Heap Lock-Free por Thread (`runtime/heap.c`)**: slab cache por thread para blocos `<= 512 B` (24 blocos por classe, com proteção anti-double-free via flag `F_CACHED`), removendo contenção no mutex global do heap.
-- **Afinidade Topológica 1+3+4 (`runtime/kernel32.c`)**:
-  - Main/Render Thread fixada no cluster rápido (`cpu4-7`, prioridade `nice -8`), evitando reset de máscara pelo `core_ctl` quando `cpu7` inicia isolado e impedindo deriva para núcleos Little.
-  - Worker threads do jogo e DXVK CS/Submit nos núcleos Gold (`cpu4-6`).
-  - Threads de fundo (compilação de shaders, watchdog, timers) isoladas nos núcleos Little (`cpu0-3`).
+- **Afinidade Anti-Preempção & Scheduling (`runtime/kernel32.c`, `sync_spinlock.h`)**:
+  - Main/Render Thread (`nice -8`) e DXVK CS/Submit (`nice -4`) no cluster rápido (`cpu4-7`).
+  - Workers de streaming/loading/Havok liberados para `0-7` (evitando contenção em 2 núcleos quando `core_ctl` isola `cpu4`/`cpu7` a 30 FPS).
+  - Threads de fundo (compiladores DXVK-Async, watchdog, timers) nos núcleos Little (`cpu0-3`).
+  - `Spinlock` reduzido de `200` → `24` iterações no ARM64, `Sleep()`/`SleepEx()` via `clock_nanosleep` preciso e buffers de célula/background loading no `Skyrim.ini`.
 
 ### 4. Áudio em Tempo Real & Dublagem xWMA (`v0.19` – `v0.23`)
 - **AAudio RT Direto + Mixer 5.1 NEON (`runtime/xaudio2.c`)**: callback de baixa latência direto no AAudio, mixagem 5.1 vetorizada em ARM64 NEON, correção de drops de escrita parcial de 1 ms no SDL2 e filtro DSP de-clicking, eliminando estalos no áudio.

@@ -6,6 +6,9 @@
 #include "skyrim_build_defaults.h"
 #endif
 #include <SDL2/SDL.h>
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
 #ifndef __ANDROID__
 #include <fcntl.h>
 #endif
@@ -17,10 +20,17 @@ static void load_key_script(void);
 static int SDLCALL lifecycle_watch(void *ud, SDL_Event *e) {
     (void)ud;
     extern void xaudio2_set_suspended(int suspended);
-    if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_DIDENTERBACKGROUND)
+    if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_DIDENTERBACKGROUND) {
         xaudio2_set_suspended(1);
-    else if (e->type == SDL_APP_DIDENTERFOREGROUND)
+#ifdef __ANDROID__
+        if (e->type == SDL_APP_WILLENTERBACKGROUND) {
+            void (*save_cache)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "dxvk_save_pipeline_cache");
+            if (save_cache) save_cache();
+        }
+#endif
+    } else if (e->type == SDL_APP_DIDENTERFOREGROUND) {
         xaudio2_set_suspended(0);
+    }
     return 1;
 }
 

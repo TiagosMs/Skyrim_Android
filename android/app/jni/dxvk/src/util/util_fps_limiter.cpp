@@ -90,7 +90,7 @@ namespace dxvk {
       // have a number of slow frames immediately followed by a fast one.
       frameTime = std::chrono::duration_cast<NtTimerDuration>(t1 - t0);
       m_deviation += frameTime - m_targetInterval;
-      m_deviation = std::min(m_deviation, m_targetInterval / 16);
+      m_deviation = std::max(-m_targetInterval / 16, std::min(m_deviation, m_targetInterval / 16));
     }
 
     m_lastFrame = t1;
