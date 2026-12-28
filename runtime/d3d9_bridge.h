@@ -60,16 +60,32 @@ struct D3D9StateCache {
     void *tex_val[16]{};
     uint32_t stream_valid = 0;
     struct { void *vb; UINT off; UINT stride; } stream_val[16]{};
+    uint32_t stream_freq_valid = 0;
+    UINT stream_freq_val[16]{};
+    uint32_t tss_valid[8]{};
+    DWORD tss_val[8][32]{};
+    bool vp_valid = false;
+    D3DVIEWPORT9 vp_val{};
+    bool sc_valid = false;
+    RECT sc_val{};
     uint32_t ptr_valid = 0; /* bit 0=ib, 1=vdecl, 2=vs, 3=ps */
     void *ib = nullptr;
     void *vdecl = nullptr;
     void *vs = nullptr;
     void *ps = nullptr;
-    /* Shader float constant shadow cache: avoids redundant DXVK invalidateBuffer + descriptor churn. */
+    /* Shader float/int/bool constant shadow cache: avoids redundant DXVK buffer & descriptor churn. */
     uint32_t vs_cf_valid[8]{};
     alignas(16) uint32_t vs_cf[256][4]{};
     uint32_t ps_cf_valid[7]{};
     alignas(16) uint32_t ps_cf[224][4]{};
+    uint32_t vs_ci_valid = 0;
+    alignas(16) uint32_t vs_ci[16][4]{};
+    uint32_t ps_ci_valid = 0;
+    alignas(16) uint32_t ps_ci[16][4]{};
+    uint32_t vs_cb_valid = 0;
+    uint32_t vs_cb_val = 0;
+    uint32_t ps_cb_valid = 0;
+    uint32_t ps_cb_val = 0;
 
     inline void invalidate() { gen.fetch_add(1, std::memory_order_release); }
     inline void bind_owner(IDirect3DDevice9 *d) {
@@ -92,12 +108,38 @@ struct D3D9StateCache {
             memset(samp_valid, 0, sizeof samp_valid);
             tex_valid = 0;
             stream_valid = 0;
+            stream_freq_valid = 0;
+            memset(tss_valid, 0, sizeof tss_valid);
+            vp_valid = false;
+            sc_valid = false;
             ptr_valid = 0;
             memset(vs_cf_valid, 0, sizeof vs_cf_valid);
             memset(ps_cf_valid, 0, sizeof ps_cf_valid);
+            vs_ci_valid = 0;
+            ps_ci_valid = 0;
+            vs_cb_valid = 0;
+            ps_cb_valid = 0;
             local_gen = g;
         }
         return true;
+    }
+
+    static inline bool cb_range_same(uint32_t valid, uint32_t vals, uint32_t start, uint32_t count, const BOOL *src) {
+        uint32_t mask = ((1u << count) - 1u) << start;
+        if ((valid & mask) != mask) return false;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t bit = 1u << (start + i);
+            if (((vals & bit) != 0) != (src[i] != 0)) return false;
+        }
+        return true;
+    }
+
+    static inline void cb_range_store(uint32_t &valid, uint32_t &vals, uint32_t start, uint32_t count, const BOOL *src) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t bit = 1u << (start + i);
+            valid |= bit;
+            if (src[i]) vals |= bit; else vals &= ~bit;
+        }
     }
 
     static inline bool cf_range_same(const uint32_t *valid, const uint32_t (*vals)[4],

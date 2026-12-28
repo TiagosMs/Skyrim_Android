@@ -4,8 +4,13 @@
 
 namespace dxvk::sync {
 
+#if defined(__aarch64__)
+  void RecursiveSpinlock::lock_slow() {
+    spin(24, [this] { return try_lock(); });
+  }
+#else
   void RecursiveSpinlock::lock() {
-    spin(2000, [this] { return try_lock(); });
+    spin(24, [this] { return try_lock(); });
   }
 
 
@@ -33,5 +38,6 @@ namespace dxvk::sync {
     m_counter += 1;
     return true;
   }
+#endif
 
 }

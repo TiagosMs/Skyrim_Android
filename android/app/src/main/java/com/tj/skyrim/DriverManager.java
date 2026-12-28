@@ -403,6 +403,7 @@ public final class DriverManager {
             }
             File dxvkCache = new File(new File(persistRoot, "dxvk_cache"), cacheTag);
             dxvkCache.mkdirs();
+            bootstrapPrewarmedCache(ctx, dxvkCache);
             Os.setenv("DXVK_STATE_CACHE_PATH", dxvkCache.getAbsolutePath(), true);
             Os.setenv("SKYRIM_PIPELINE_CACHE_DIR", dxvkCache.getAbsolutePath(), true);
 
@@ -427,6 +428,27 @@ public final class DriverManager {
                 Os.unsetenv("MESA_VK_WSI_PRESENT_MODE");
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void bootstrapPrewarmedCache(Context ctx, File dxvkCacheDir) {
+        File dst = new File(dxvkCacheDir, "TESV.exe.dxvk-cache");
+        if (dst.isFile() && dst.length() > 64) return;
+        File tmp = new File(dxvkCacheDir, "TESV.exe.dxvk-cache.tmp");
+        try (InputStream in = ctx.getAssets().open("skyrim.dxvk-cache");
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[131072];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.getFD().sync();
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(dst)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
         }
     }
 

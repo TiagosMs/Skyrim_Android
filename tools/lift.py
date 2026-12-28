@@ -156,10 +156,11 @@ HOST_OVERRIDES_SKYRIM = {
         # Statically-linked zlib 1.2.3 (BSA & savegame inflate/deflate) -> native ARM64 libz
         0x91A580, 0x91A5E0, 0x91A6B0, 0x91A7C0, 0x91BDC0,
         0x91BE90, 0x91C670, 0x91D5F0, 0x91D810,
-        # Statically-linked MSVC CRT memset / memcpy / memmove -> native NEON libc (0 spills)
+        # Statically-linked MSVC CRT memset / memcpy / memmove / safe string & TLS PTD -> native ARM64
         0xF52240, 0xF52E30, 0xF537F0,
-        # Profiled 3D gameplay hotspots -> ARMv8 hardware CRC32B & ARM64 FMA dot product
-        0xD6AD70, 0x472550,
+        0xF5372D, 0xF52394, 0xF52317, 0xF52591, 0xF5D79F, 0xF5D818,
+        # Profiled 3D gameplay hotspots -> ARMv8 CRC32B, FMA dot product, BSCRC string hashes
+        0xD6AD70, 0x472550, 0xA50620, 0xA4A4E0,
     },
 } if pe.FILE_HEADER.TimeDateStamp == 0x51437CE5 else {}
 # LIFT_GAME=marvel|skyrim selects the overrides (runtime built with -DGAME_MARVEL / -DGAME_SKYRIM).
@@ -259,6 +260,10 @@ class Lifter:
         self.calls = set()
         self.need_dispatch = False
         self._lf = FALL
+        self.used_xmm = set()
+        self.max_xst = 0
+        self._xst_d = None
+        self.x87_ssa_ops = 0
 
     # ---------------- operands ----------------
     def reg_get(self, r):
@@ -809,14 +814,205 @@ class Lifter:
         return ["while (ecx) { %s ecx--; if (f.zf) break; }" % body]
 
     # ---------------- x87 ----------------
+    @staticmethod
+    def x87_bytes(i):
+        b = i.bytes
+        k = 0
+        while k < len(b) and b[k] in (0x9B, 0x66, 0xF2, 0xF3, 0x2E, 0x3E, 0x26, 0x36, 0x64, 0x65):
+            k += 1
+        if k < len(b) and 0xD8 <= b[k] <= 0xDF:
+            return (b[k], b[k + 1])
+        return None
+
+    @staticmethod
+    def x87_spec(op, modrm):
+        """Returns (ssa_ok, min_depth, delta) for an x87 opcode."""
+        mod = modrm >> 6
+        reg = (modrm >> 3) & 7
+        rm = modrm & 7
+        if mod != 3:
+            if op in (0xD8, 0xDC, 0xDA, 0xDE):
+                return (True, 1, -1 if reg == 3 else 0)
+            if op == 0xD9:
+                if reg == 0:
+                    return (True, 0, 1)
+                if reg == 2:
+                    return (True, 1, 0)
+                if reg == 3:
+                    return (True, 1, -1)
+                if reg in (5, 7):
+                    return (True, 0, 0)
+                return (False, 0, 0)
+            if op == 0xDB:
+                if reg in (0, 5):
+                    return (True, 0, 1)
+                if reg in (1, 3, 7):
+                    return (True, 1, -1)
+                if reg == 2:
+                    return (True, 1, 0)
+                return (False, 0, 0)
+            if op == 0xDD:
+                if reg == 0:
+                    return (True, 0, 1)
+                if reg in (1, 3):
+                    return (True, 1, -1)
+                if reg == 2:
+                    return (True, 1, 0)
+                if reg == 7:
+                    return (True, 0, 0)
+                return (False, 0, 0)
+            if op == 0xDF:
+                if reg in (0, 5):
+                    return (True, 0, 1)
+                if reg in (1, 3, 7):
+                    return (True, 1, -1)
+                if reg == 2:
+                    return (True, 1, 0)
+                return (False, 0, 0)
+            return (False, 0, 0)
+        if op == 0xD8:
+            return (True, max(1, rm + 1), -1 if reg == 3 else 0)
+        if op == 0xD9:
+            if reg == 0:
+                return (True, rm + 1, 1)
+            if reg == 1:
+                return (True, max(1, rm + 1), 0)
+            if modrm == 0xD0:
+                return (True, 0, 0)
+            if modrm in (0xE0, 0xE1, 0xE4, 0xF0, 0xFA, 0xFC, 0xFE, 0xFF):
+                return (True, 1, 0)
+            if modrm in (0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE):
+                return (True, 0, 1)
+            if modrm in (0xF1, 0xF3, 0xF9):
+                return (True, 2, -1)
+            if modrm in (0xF2, 0xFB):
+                return (True, 1, 1)
+            if modrm == 0xFD:
+                return (True, 2, 0)
+            return (False, 0, 0)
+        if op == 0xDA:
+            if modrm == 0xE9:
+                return (True, 2, -2)
+            if reg in (0, 1, 2, 3):
+                return (True, max(1, rm + 1), 0)
+            return (False, 0, 0)
+        if op == 0xDB:
+            if modrm == 0xE2:
+                return (True, 0, 0)
+            if reg in (0, 1, 2, 3, 5, 6):
+                return (True, max(1, rm + 1), 0)
+            return (False, 0, 0)
+        if op == 0xDC:
+            return (True, max(1, rm + 1), -1 if reg == 3 else 0)
+        if op == 0xDD:
+            if reg == 0:
+                return (True, 0, 0)
+            if reg in (2, 4):
+                return (True, max(1, rm + 1), 0)
+            if reg in (3, 5):
+                return (True, max(1, rm + 1), -1)
+            return (False, 0, 0)
+        if op == 0xDE:
+            if modrm == 0xD9:
+                return (True, 2, -2)
+            if reg in (0, 1, 4, 5, 6, 7):
+                return (True, max(1, rm + 1), -1)
+            return (False, 0, 0)
+        if op == 0xDF:
+            if modrm == 0xE0:
+                return (True, 0, 0)
+            if reg in (5, 6):
+                return (True, max(1, rm + 1), -1)
+            if reg == 0:
+                return (True, 1, -1)
+            return (False, 0, 0)
+        return (False, 0, 0)
+
+    def find_x87_windows(self, insns):
+        """Find maximal basic-block-local balanced x87 SSA windows (0->...->0, or 0->...->1 before ret)."""
+        n = len(insns)
+        windows = {}  # start_k -> (end_k, flush_ret)
+        k = 0
+        while k < n:
+            xb = self.x87_bytes(insns[k])
+            if xb is None:
+                k += 1
+                continue
+            ok, md_, dl = self.x87_spec(xb[0], xb[1])
+            if not (ok and md_ == 0 and dl > 0):
+                k += 1
+                continue
+            depth = 0
+            last_zero = None
+            flush_ret_end = None
+            for j in range(k, n):
+                ij = insns[j]
+                if self.is_term(ij):
+                    if x86.X86_GRP_RET in ij.groups and depth == 1 and j > k:
+                        flush_ret_end = j - 1
+                    break
+                mn = ij.mnemonic
+                if mn in ("emms", "femms", "int", "int3") or any(
+                        op.type == x86.X86_OP_REG and x86.X86_REG_MM0 <= op.reg <= x86.X86_REG_MM7
+                        for op in ij.operands):
+                    break
+                xbj = self.x87_bytes(ij)
+                if xbj is not None:
+                    okj, mdj, dlj = self.x87_spec(xbj[0], xbj[1])
+                    if not okj or depth < mdj or depth + dlj > 8 or depth + dlj < 0:
+                        break
+                    depth += dlj
+                    if depth == 0:
+                        last_zero = j
+            if flush_ret_end is not None:
+                windows[k] = (flush_ret_end, True)
+                k = flush_ret_end + 1
+            elif last_zero is not None:
+                windows[k] = (last_zero, False)
+                k = last_zero + 1
+            else:
+                k += 1
+        return windows
+
     def lift_x87(self, i, op, modrm):
         mod = modrm >> 6
         reg = (modrm >> 3) & 7
         rm = modrm & 7
         o = []
         e = o.append
-        ARITH = {0: "ST(0) + %s", 1: "ST(0) * %s", 4: "ST(0) - %s", 5: "%s - ST(0)", 6: "ST(0) / %s",
-                 7: "%s / ST(0)"}
+        ssa = self._xst_d is not None
+        if ssa:
+            self.x87_ssa_ops += 1
+
+        def st(idx):
+            return ("xst_%d" % (self._xst_d - 1 - idx)) if ssa else ("ST(%d)" % idx)
+
+        def push_expr(val):
+            if ssa:
+                r = "xst_%d = %s;" % (self._xst_d, val)
+                self._xst_d += 1
+                if self._xst_d > self.max_xst:
+                    self.max_xst = self._xst_d
+                return r
+            return "fpush(c, %s);" % val
+
+        def pop_stmt():
+            if ssa:
+                self._xst_d -= 1
+                return ""
+            return " fpop(c);"
+
+        def fstat_expr():
+            return ("fstatus_d(c, %du)" % self._xst_d) if ssa else "fstatus(c)"
+
+        s0 = st(0) if (not ssa or self._xst_d >= 1) else None
+        ARITH = {0: "%s + %s", 1: "%s * %s", 4: "%s - %s", 5: "%s - %s", 6: "%s / %s", 7: "%s / %s"}
+
+        def arith_rhs(reg_, a_, b_):
+            if reg_ in (5, 7):
+                return ARITH[reg_] % (b_, a_)
+            return ARITH[reg_] % (a_, b_)
+
         if mod != 3:
             memop = next(x for x in i.operands if x.type == x86.X86_OP_MEM)
             a = self.addr(i, memop)
@@ -824,18 +1020,18 @@ class Lifter:
                 src = {0xD8: "(double)MF32(%s)", 0xDC: "MF64(%s)", 0xDA: "(double)(int32_t)M32(%s)",
                        0xDE: "(double)(int16_t)M16(%s)"}[op] % a
                 if reg in ARITH:
-                    e("ST(0) = %s;" % (ARITH[reg] % src))
+                    e("%s = %s;" % (s0, arith_rhs(reg, s0, src)))
                 elif reg == 2:
-                    e("fcompare(c, ST(0), %s);" % src)
+                    e("fcompare(c, %s, %s);" % (s0, src))
                 else:
-                    e("fcompare(c, ST(0), %s); fpop(c);" % src)
+                    e("fcompare(c, %s, %s);%s" % (s0, src, pop_stmt()))
             elif op == 0xD9:
                 if reg == 0:
-                    e("fpush(c, (double)MF32(%s));" % a)
+                    e(push_expr("(double)MF32(%s)" % a))
                 elif reg == 2:
-                    e("MF32(%s) = (float)ST(0);" % a)
+                    e("MF32(%s) = (float)%s;" % (a, s0))
                 elif reg == 3:
-                    e("MF32(%s) = (float)ST(0); fpop(c);" % a)
+                    e("MF32(%s) = (float)%s;%s" % (a, s0, pop_stmt()))
                 elif reg == 4:
                     e("fpu_env(c, %s, 1);" % a)
                 elif reg == 5:
@@ -848,97 +1044,127 @@ class Lifter:
                     raise Unsupported("d9 /%d" % reg)
             elif op == 0xDB:
                 if reg == 0:
-                    e("fpush(c, (double)(int32_t)M32(%s));" % a)
+                    e(push_expr("(double)(int32_t)M32(%s)" % a))
                 elif reg == 1:
-                    e("M32(%s) = (uint32_t)fistt32(ST(0)); fpop(c);" % a)
+                    e("M32(%s) = (uint32_t)fistt32(%s);%s" % (a, s0, pop_stmt()))
                 elif reg == 2:
-                    e("M32(%s) = (uint32_t)fist32(c, ST(0));" % a)
+                    e("M32(%s) = (uint32_t)fist32(c, %s);" % (a, s0))
                 elif reg == 3:
-                    e("M32(%s) = (uint32_t)fist32(c, ST(0)); fpop(c);" % a)
+                    e("M32(%s) = (uint32_t)fist32(c, %s);%s" % (a, s0, pop_stmt()))
                 elif reg == 5:
-                    e("fpush(c, f80_load(%s));" % a)
+                    e(push_expr("f80_load(%s)" % a))
                 elif reg == 7:
-                    e("f80_store(%s, ST(0)); fpop(c);" % a)
+                    e("f80_store(%s, %s);%s" % (a, s0, pop_stmt()))
                 else:
                     raise Unsupported("db /%d" % reg)
             elif op == 0xDD:
                 if reg == 0:
-                    e("fpush(c, MF64(%s));" % a)
+                    e(push_expr("MF64(%s)" % a))
                 elif reg == 1:
-                    e("M64(%s) = (uint64_t)fistt64(ST(0)); fpop(c);" % a)
+                    e("M64(%s) = (uint64_t)fistt64(%s);%s" % (a, s0, pop_stmt()))
                 elif reg == 2:
-                    e("MF64(%s) = ST(0);" % a)
+                    e("MF64(%s) = %s;" % (a, s0))
                 elif reg == 3:
-                    e("MF64(%s) = ST(0); fpop(c);" % a)
+                    e("MF64(%s) = %s;%s" % (a, s0, pop_stmt()))
                 elif reg == 4:
                     e("fpu_env(c, %s, 3);" % a)
                 elif reg == 6:
                     e("fpu_env(c, %s, 2);" % a)
                 elif reg == 7:
-                    e("M16(%s) = fstatus(c);" % a)
+                    e("M16(%s) = %s;" % (a, fstat_expr()))
                 else:
                     raise Unsupported("dd /%d" % reg)
             elif op == 0xDF:
                 if reg == 0:
-                    e("fpush(c, (double)(int16_t)M16(%s));" % a)
+                    e(push_expr("(double)(int16_t)M16(%s)" % a))
                 elif reg == 1:
-                    e("M16(%s) = (uint16_t)fistt16(ST(0)); fpop(c);" % a)
+                    e("M16(%s) = (uint16_t)fistt16(%s);%s" % (a, s0, pop_stmt()))
                 elif reg == 2:
-                    e("M16(%s) = (uint16_t)fist16(c, ST(0));" % a)
+                    e("M16(%s) = (uint16_t)fist16(c, %s);" % (a, s0))
                 elif reg == 3:
-                    e("M16(%s) = (uint16_t)fist16(c, ST(0)); fpop(c);" % a)
+                    e("M16(%s) = (uint16_t)fist16(c, %s);%s" % (a, s0, pop_stmt()))
                 elif reg == 5:
-                    e("fpush(c, (double)(int64_t)M64(%s));" % a)
+                    e(push_expr("(double)(int64_t)M64(%s)" % a))
                 elif reg == 7:
-                    e("M64(%s) = (uint64_t)fist64(c, ST(0)); fpop(c);" % a)
+                    e("M64(%s) = (uint64_t)fist64(c, %s);%s" % (a, s0, pop_stmt()))
                 else:
                     raise Unsupported("df /%d" % reg)
             return o
         # register forms
-        s = "ST(%d)" % rm
+        s = st(rm) if (not ssa or self._xst_d > rm) else None
         if op == 0xD8:
             if reg in ARITH:
-                e("ST(0) = %s;" % (ARITH[reg] % s))
+                e("%s = %s;" % (s0, arith_rhs(reg, s0, s)))
             elif reg == 2:
-                e("fcompare(c, ST(0), %s);" % s)
+                e("fcompare(c, %s, %s);" % (s0, s))
             else:
-                e("fcompare(c, ST(0), %s); fpop(c);" % s)
+                e("fcompare(c, %s, %s);%s" % (s0, s, pop_stmt()))
         elif op == 0xD9:
             if reg == 0:
-                e("{ double v_ = %s; fpush(c, v_); }" % s)
+                if ssa:
+                    e(push_expr(s))
+                else:
+                    e("{ double v_ = %s; %s }" % (s, push_expr("v_")))
             elif reg == 1:
-                e("{ double v_ = ST(0); ST(0) = %s; %s = v_; }" % (s, s))
+                if rm != 0:
+                    e("{ double v_ = %s; %s = %s; %s = v_; }" % (s0, s0, s, s))
             elif modrm == 0xD0:
                 pass
+            elif modrm == 0xE0:
+                e("%s = -%s;" % (s0, s0))
+            elif modrm == 0xE1:
+                e("%s = fabs(%s);" % (s0, s0))
+            elif modrm == 0xE4:
+                e("fcompare(c, %s, 0.0);" % s0)
+            elif modrm == 0xE5:
+                e("fxam(c);")
+            elif modrm in (0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE):
+                CVAL = {0xE8: "1.0", 0xE9: "3.321928094887362347870", 0xEA: "1.442695040888963407360",
+                        0xEB: "M_PI", 0xEC: "0.301029995663981195214", 0xED: "M_LN2", 0xEE: "0.0"}
+                e(push_expr(CVAL[modrm]))
+            elif modrm == 0xF0:
+                e("%s = exp2(%s) - 1.0;" % (s0, s0))
+            elif modrm == 0xF1:
+                s1 = st(1)
+                e("%s = %s * log2(%s);%s" % (s1, s1, s0, pop_stmt()))
+            elif modrm == 0xF2:
+                e("%s = tan(%s); %s c->c2 = 0;" % (s0, s0, push_expr("1.0")))
+            elif modrm == 0xF3:
+                s1 = st(1)
+                e("%s = atan2(%s, %s);%s" % (s1, s1, s0, pop_stmt()))
+            elif modrm == 0xF5:
+                e("fprem(c, 1);")
+            elif modrm == 0xF6:
+                e("c->top = (c->top - 1) & 7;")
+            elif modrm == 0xF7:
+                e("c->top = (c->top + 1) & 7;")
+            elif modrm == 0xF8:
+                e("fprem(c, 0);")
+            elif modrm == 0xF9:
+                s1 = st(1)
+                e("%s = %s * log2(%s + 1.0);%s" % (s1, s1, s0, pop_stmt()))
+            elif modrm == 0xFA:
+                e("%s = sqrt(%s);" % (s0, s0))
+            elif modrm == 0xFB:
+                e("{ double v_ = %s; %s = sin(v_); %s c->c2 = 0; }" % (s0, s0, push_expr("cos(v_)")))
+            elif modrm == 0xFC:
+                e("%s = fround(c, %s);" % (s0, s0))
+            elif modrm == 0xFD:
+                s1 = st(1)
+                e("%s = ldexp(%s, (int)trunc(%s));" % (s0, s0, s1))
+            elif modrm == 0xFE:
+                e("%s = sin(%s); c->c2 = 0;" % (s0, s0))
+            elif modrm == 0xFF:
+                e("%s = cos(%s); c->c2 = 0;" % (s0, s0))
             else:
-                ONE = {
-                    0xE0: "ST(0) = -ST(0);", 0xE1: "ST(0) = fabs(ST(0));",
-                    0xE4: "fcompare(c, ST(0), 0.0);", 0xE5: "fxam(c);",
-                    0xE8: "fpush(c, 1.0);", 0xE9: "fpush(c, 3.321928094887362347870);",
-                    0xEA: "fpush(c, 1.442695040888963407360);", 0xEB: "fpush(c, M_PI);",
-                    0xEC: "fpush(c, 0.301029995663981195214);", 0xED: "fpush(c, M_LN2);",
-                    0xEE: "fpush(c, 0.0);",
-                    0xF0: "ST(0) = exp2(ST(0)) - 1.0;",
-                    0xF1: "ST(1) = ST(1) * log2(ST(0)); fpop(c);",
-                    0xF2: "ST(0) = tan(ST(0)); fpush(c, 1.0); c->c2 = 0;",
-                    0xF3: "ST(1) = atan2(ST(1), ST(0)); fpop(c);",
-                    0xF5: "fprem(c, 1);", 0xF6: "c->top = (c->top - 1) & 7;",
-                    0xF7: "c->top = (c->top + 1) & 7;", 0xF8: "fprem(c, 0);",
-                    0xF9: "ST(1) = ST(1) * log2(ST(0) + 1.0); fpop(c);",
-                    0xFA: "ST(0) = sqrt(ST(0));",
-                    0xFB: "{ double v_ = ST(0); ST(0) = sin(v_); fpush(c, cos(v_)); c->c2 = 0; }",
-                    0xFC: "ST(0) = fround(c, ST(0));", 0xFD: "ST(0) = ldexp(ST(0), (int)trunc(ST(1)));",
-                    0xFE: "ST(0) = sin(ST(0)); c->c2 = 0;", 0xFF: "ST(0) = cos(ST(0)); c->c2 = 0;",
-                }
-                if modrm not in ONE:
-                    raise Unsupported("d9 %02x" % modrm)
-                e(ONE[modrm])
+                raise Unsupported("d9 %02x" % modrm)
         elif op == 0xDA:
             if modrm == 0xE9:
-                e("fcompare(c, ST(0), ST(1)); fpop(c); fpop(c);")
+                s1 = st(1)
+                e("fcompare(c, %s, %s);%s%s" % (s0, s1, pop_stmt(), pop_stmt()))
             elif reg in (0, 1, 2, 3):
                 cond = ["f.cf", "f.zf", "(f.cf || f.zf)", "f.pf"][reg]
-                e("if (%s) ST(0) = %s;" % (cond, s))
+                e("if (%s) %s = %s;" % (cond, s0, s))
             else:
                 raise Unsupported("da %02x" % modrm)
         elif op == 0xDB:
@@ -948,58 +1174,74 @@ class Lifter:
                 e("c->top = 0; c->fpu_cw = 0x37F; c->c0 = c->c1 = c->c2 = c->c3 = 0;")
             elif reg in (0, 1, 2, 3):
                 cond = ["!f.cf", "!f.zf", "(!f.cf && !f.zf)", "!f.pf"][reg]
-                e("if (%s) ST(0) = %s;" % (cond, s))
+                e("if (%s) %s = %s;" % (cond, s0, s))
             elif reg in (5, 6):
-                e("{ double a_ = ST(0), b_ = %s; if (a_ != a_ || b_ != b_) { f.zf = f.pf = f.cf = 1; } "
-                  "else { f.zf = a_ == b_; f.pf = 0; f.cf = a_ < b_; } f.of = f.sf = 0; }" % s)
+                e("{ double a_ = %s, b_ = %s; if (a_ != a_ || b_ != b_) { f.zf = f.pf = f.cf = 1; } "
+                  "else { f.zf = a_ == b_; f.pf = 0; f.cf = a_ < b_; } f.of = f.sf = 0; }" % (s0, s))
             else:
                 raise Unsupported("db %02x" % modrm)
         elif op == 0xDC:
-            DC = {0: "%s = %s + ST(0);", 1: "%s = %s * ST(0);", 4: "%s = ST(0) - %s;", 5: "%s = %s - ST(0);",
-                  6: "%s = ST(0) / %s;", 7: "%s = %s / ST(0);"}
+            DC = {0: "%s = %s + %s;", 1: "%s = %s * %s;", 4: "%s = %s - %s;", 5: "%s = %s - %s;",
+                  6: "%s = %s / %s;", 7: "%s = %s / %s;"}
             if reg in DC:
-                e(DC[reg] % (s, s))
+                if reg in (4, 6):
+                    e(DC[reg] % (s, s0, s))
+                else:
+                    e(DC[reg] % (s, s, s0))
             elif reg == 2:
-                e("fcompare(c, ST(0), %s);" % s)
+                e("fcompare(c, %s, %s);" % (s0, s))
             else:
-                e("fcompare(c, ST(0), %s); fpop(c);" % s)
+                e("fcompare(c, %s, %s);%s" % (s0, s, pop_stmt()))
         elif op == 0xDD:
             if reg == 0:
                 pass  # ffree: tag only
             elif reg == 2:
-                e("%s = ST(0);" % s)
+                if rm != 0:
+                    e("%s = %s;" % (s, s0))
             elif reg == 3:
-                e("%s = ST(0); fpop(c);" % s)
+                if ssa and rm == 0:
+                    pop_stmt()
+                else:
+                    e("%s = %s;%s" % (s, s0, pop_stmt()))
             elif reg == 4:
-                e("fcompare(c, ST(0), %s);" % s)
+                e("fcompare(c, %s, %s);" % (s0, s))
             elif reg == 5:
-                e("fcompare(c, ST(0), %s); fpop(c);" % s)
+                e("fcompare(c, %s, %s);%s" % (s0, s, pop_stmt()))
             else:
                 raise Unsupported("dd %02x" % modrm)
         elif op == 0xDE:
-            DE = {0: "%s = %s + ST(0);", 1: "%s = %s * ST(0);", 4: "%s = ST(0) - %s;", 5: "%s = %s - ST(0);",
-                  6: "%s = ST(0) / %s;", 7: "%s = %s / ST(0);"}
+            DE = {0: "%s = %s + %s;", 1: "%s = %s * %s;", 4: "%s = %s - %s;", 5: "%s = %s - %s;",
+                  6: "%s = %s / %s;", 7: "%s = %s / %s;"}
             if modrm == 0xD9:
-                e("fcompare(c, ST(0), ST(1)); fpop(c); fpop(c);")
+                s1 = st(1)
+                e("fcompare(c, %s, %s);%s%s" % (s0, s1, pop_stmt(), pop_stmt()))
             elif reg in DE:
-                e((DE[reg] % (s, s)) + " fpop(c);")
+                if reg in (4, 6):
+                    e((DE[reg] % (s, s0, s)) + pop_stmt())
+                else:
+                    e((DE[reg] % (s, s, s0)) + pop_stmt())
             else:
                 raise Unsupported("de %02x" % modrm)
         elif op == 0xDF:
             if modrm == 0xE0:
-                e(self.reg_set("ax", "fstatus(c)"))
+                e(self.reg_set("ax", fstat_expr()))
             elif reg in (5, 6):
-                e("{ double a_ = ST(0), b_ = %s; if (a_ != a_ || b_ != b_) { f.zf = f.pf = f.cf = 1; } "
-                  "else { f.zf = a_ == b_; f.pf = 0; f.cf = a_ < b_; } f.of = f.sf = 0; fpop(c); }" % s)
+                e("{ double a_ = %s, b_ = %s; if (a_ != a_ || b_ != b_) { f.zf = f.pf = f.cf = 1; } "
+                  "else { f.zf = a_ == b_; f.pf = 0; f.cf = a_ < b_; } f.of = f.sf = 0;%s }" % (s0, s, pop_stmt()))
             elif reg == 0:
-                e("fpop(c);")
+                if ssa:
+                    pop_stmt()
+                else:
+                    e("fpop(c);")
             else:
                 raise Unsupported("df %02x" % modrm)
         return o
 
     # ---------------- SSE (subset; mostly CRT internals) ----------------
     def xmm(self, i, op):
-        return "c->xmm[%d]" % (op.reg - x86.X86_REG_XMM0)
+        k = op.reg - x86.X86_REG_XMM0
+        self.used_xmm.add(k)
+        return "xmm%d" % k
 
     def lift_mmx(self, i):
         mn = i.mnemonic
@@ -1304,24 +1546,85 @@ class Lifter:
         nblk = len(decoded)
         blk_idx = {a: bi for bi, (a, _, _) in enumerate(decoded)}
         blk_has_call = [False] * nblk
-        blk_has_sh_load = [False] * nblk
         blk_has_sh_store = [False] * nblk
+        blk_sh_loads = [[] for _ in range(nblk)]
+        blk_induct = [set() for _ in range(nblk)]
+        blk_stack_const = [set() for _ in range(nblk)]
+        blk_reg_copies = [[] for _ in range(nblk)]   # (dst32, src32)
+        blk_load_deps = [[] for _ in range(nblk)]    # (dst32, base32, idx32)
+
+        def reg32_of(rname):
+            if rname in REG32:
+                return rname
+            if rname in REG16:
+                return REG16[rname]
+            if rname in REG8L:
+                return REG8L[rname]
+            if rname in REG8H:
+                return REG8H[rname]
+            return None
+
         for bi, (a, b, insns) in enumerate(decoded):
             for i in insns:
                 mn = i.mnemonic
+                ops = i.operands
                 if mn == "call" or mn.startswith("lock ") or mn == "pause":
                     blk_has_call[bi] = True
-                elif mn == "xchg" and any(op.type == x86.X86_OP_MEM for op in i.operands):
+                elif mn == "xchg" and any(op.type == x86.X86_OP_MEM for op in ops):
                     blk_has_call[bi] = True
                 if mn != "lea":
-                    for op in i.operands:
+                    for op in ops:
                         if op.type == x86.X86_OP_MEM and not stack_op(i, op, frame):
                             if op.access & 1:
-                                blk_has_sh_load[bi] = True
+                                b32 = reg32_of(i.reg_name(op.mem.base)) if op.mem.base else None
+                                x32 = reg32_of(i.reg_name(op.mem.index)) if op.mem.index else None
+                                blk_sh_loads[bi].append((b32, x32))
                             if op.access & 2:
                                 blk_has_sh_store[bi] = True
+                # Classify register updates for pointer-invariant spin-wait detection
+                tail_mn = mn.split()[-1]
+                if tail_mn in ("movsb", "movsw", "movsd", "cmpsb", "cmpsw", "cmpsd"):
+                    blk_induct[bi].update(("esi", "edi", "ecx"))
+                elif tail_mn in ("stosb", "stosw", "stosd", "scasb", "scasw", "scasd"):
+                    blk_induct[bi].update(("edi", "ecx"))
+                elif tail_mn in ("lodsb", "lodsw", "lodsd"):
+                    blk_induct[bi].update(("esi", "ecx"))
+                elif mn == "loop":
+                    blk_induct[bi].add("ecx")
+                elif ops and ops[0].type == x86.X86_OP_REG:
+                    d32 = reg32_of(i.reg_name(ops[0].reg))
+                    if d32:
+                        if mn in ("inc", "dec", "add", "sub", "adc", "sbb", "shl", "sal", "shr", "sar", "rol", "ror"):
+                            blk_induct[bi].add(d32)
+                        elif mn == "lea" and len(ops) >= 2 and ops[1].type == x86.X86_OP_MEM:
+                            b32 = reg32_of(i.reg_name(ops[1].mem.base)) if ops[1].mem.base else None
+                            x32 = reg32_of(i.reg_name(ops[1].mem.index)) if ops[1].mem.index else None
+                            if d32 == b32 or d32 == x32:
+                                blk_induct[bi].add(d32)
+                            else:
+                                if b32:
+                                    blk_reg_copies[bi].append((d32, b32))
+                                if x32:
+                                    blk_reg_copies[bi].append((d32, x32))
+                        elif mn in ("mov", "movzx", "movsx") and len(ops) >= 2:
+                            if ops[1].type == x86.X86_OP_IMM:
+                                blk_stack_const[bi].add(d32)
+                            elif ops[1].type == x86.X86_OP_MEM:
+                                if stack_op(i, ops[1], frame):
+                                    blk_stack_const[bi].add(d32)
+                                else:
+                                    b32 = reg32_of(i.reg_name(ops[1].mem.base)) if ops[1].mem.base else None
+                                    x32 = reg32_of(i.reg_name(ops[1].mem.index)) if ops[1].mem.index else None
+                                    if d32 == b32 or d32 == x32:
+                                        blk_induct[bi].add(d32)
+                                    else:
+                                        blk_load_deps[bi].append((d32, b32, x32))
+                            elif ops[1].type == x86.X86_OP_REG:
+                                s32 = reg32_of(i.reg_name(ops[1].reg))
+                                if s32:
+                                    blk_reg_copies[bi].append((d32, s32))
                 if mn in ("loop", "jecxz") or x86.X86_GRP_JUMP in i.groups:
-                    op0 = i.operands[0] if i.operands else None
+                    op0 = ops[0] if ops else None
                     if op0 and op0.type == x86.X86_OP_IMM:
                         t = op0.imm & 0xFFFFFFFF
                         if t in blk_idx and t <= i.address:
@@ -1341,10 +1644,29 @@ class Lifter:
         for h_bi, s_bi in back_edges:
             if s_bi - h_bi <= 8:
                 any_call = any(blk_has_call[k] for k in range(h_bi, s_bi + 1))
-                any_ld = any(blk_has_sh_load[k] for k in range(h_bi, s_bi + 1))
                 any_st = any(blk_has_sh_store[k] for k in range(h_bi, s_bi + 1))
-                if not any_call and any_ld and not any_st:
-                    loop_headers.add(decoded[h_bi][0])
+                if not any_call and not any_st:
+                    sh_loads = [ld for k in range(h_bi, s_bi + 1) for ld in blk_sh_loads[k]]
+                    if sh_loads:
+                        sc = set().union(*(blk_stack_const[k] for k in range(h_bi, s_bi + 1)))
+                        var = set().union(*(blk_induct[k] for k in range(h_bi, s_bi + 1))) - sc
+                        copies = [e for k in range(h_bi, s_bi + 1) for e in blk_reg_copies[k]]
+                        ldeps = [e for k in range(h_bi, s_bi + 1) for e in blk_load_deps[k]]
+                        ch = True
+                        while ch:
+                            ch = False
+                            for dst, src in copies:
+                                if src in var and dst not in var and dst not in sc:
+                                    var.add(dst)
+                                    ch = True
+                            for dst, b32, x32 in ldeps:
+                                if ((b32 and b32 in var) or (x32 and x32 in var)) and dst not in var and dst not in sc:
+                                    var.add(dst)
+                                    ch = True
+                        # Only emit LOOP_BARRIER() if at least one shared load has loop-invariant address
+                        if any((b32 is None or b32 not in var) and (x32 is None or x32 not in var)
+                               for b32, x32 in sh_loads):
+                            loop_headers.add(decoded[h_bi][0])
 
         # Backward CFG flag liveness analysis: eliminates ~65-75% of flag computations & 99.9% of parity.
         succs = [[] for _ in range(nblk)]
@@ -1418,7 +1740,14 @@ class Lifter:
                 ig, ik = i_gk[bi][k]
                 cur_l = (cur_l & ~ik) | ig
             ld_pending = False
+            x87_wins = self.find_x87_windows(insns)
+            win_end = -1
+            win_flush_ret = False
+            self._xst_d = None
             for k, i in enumerate(insns):
+                if k in x87_wins:
+                    win_end, win_flush_ret = x87_wins[k]
+                    self._xst_d = 0
                 last = k == len(insns) - 1
                 nxt = i.address + i.size
                 self._lf = la_arr[k]
@@ -1437,12 +1766,22 @@ class Lifter:
                     lines = mem_order(i, lines, frame)
                 for line in lines:
                     body.append("    " + line)
+                if k == win_end:
+                    if win_flush_ret:
+                        assert self._xst_d == 1, "x87 SSA flush_ret depth %d at %X" % (self._xst_d, i.address)
+                        body.append("    fpush(c, xst_0);")
+                    else:
+                        assert self._xst_d == 0, "x87 SSA balanced depth %d at %X" % (self._xst_d, i.address)
+                    self._xst_d = None
+                    win_end = -1
+                    win_flush_ret = False
                 if last and not self.is_term(i):
                     # fall through into the next block
                     if bi + 1 < len(order) and order[bi + 1][0] == nxt:
                         pass
                     else:
                         body.append("    " + self.goto(nxt))
+            assert self._xst_d is None, "unclosed x87 SSA window in %X" % self.f
         if self.need_dispatch:
             cases = " ".join("case 0x%Xu: goto L_%X;" % (b, b) for b in sorted(self.block_starts))
             body.append("L_dispatch:")
@@ -1450,16 +1789,34 @@ class Lifter:
 
         uses_edi = any("edi" in ln for ln in body)
         sfx = "_EDI" if uses_edi else "_NOEDI"
+        used_xmm = sorted(self.used_xmm)
+        xmm_sp = " ".join("c->xmm[%d] = xmm%d;" % (k, k) for k in used_xmm)
+        xmm_rl = " ".join("xmm%d = c->xmm[%d];" % (k, k) for k in used_xmm)
         o = self.out
         o.append(hdr)
         o.append("    LIFT_PROLOGUE%s();" % sfx)
+        if used_xmm:
+            o.append("    Xmm " + ", ".join("xmm%d = c->xmm[%d]" % (k, k) for k in used_xmm) + ";")
+        if self.max_xst:
+            o.append("    double " + ", ".join("xst_%d = 0.0" % k for k in range(self.max_xst)) + ";")
         for ln in body:
-            if "SPILL_" in ln or "RELOAD_" in ln or "CALL_IC2(" in ln:
-                ln = (ln.replace("SPILL_D()", "SPILL_D%s()" % sfx)
-                        .replace("RELOAD_D()", "RELOAD_D%s()" % sfx)
-                        .replace("SPILL_H()", "SPILL_H%s()" % sfx)
-                        .replace("RELOAD_H()", "RELOAD_H%s()" % sfx)
-                        .replace("CALL_IC2(", "CALL_IC2%s(" % sfx))
+            if "SPILL_" in ln or "RELOAD_" in ln or "CALL_IC2(" in ln or "XMM_" in ln:
+                if used_xmm:
+                    ln = (ln.replace("XMM_SP();", xmm_sp)
+                            .replace("XMM_RL();", xmm_rl)
+                            .replace("SPILL_D();", "%s SPILL_D%s();" % (xmm_sp, sfx))
+                            .replace("RELOAD_D();", "RELOAD_D%s(); %s" % (sfx, xmm_rl))
+                            .replace("SPILL_H();", "%s SPILL_H%s();" % (xmm_sp, sfx))
+                            .replace("RELOAD_H();", "RELOAD_H%s(); %s" % (sfx, xmm_rl))
+                            .replace("CALL_IC2(", "CALL_IC2%s(" % sfx))
+                else:
+                    ln = (ln.replace("XMM_SP(); ", "").replace(" XMM_RL();", "")
+                            .replace("XMM_SP();", "").replace("XMM_RL();", "")
+                            .replace("SPILL_D()", "SPILL_D%s()" % sfx)
+                            .replace("RELOAD_D()", "RELOAD_D%s()" % sfx)
+                            .replace("SPILL_H()", "SPILL_H%s()" % sfx)
+                            .replace("RELOAD_H()", "RELOAD_H%s()" % sfx)
+                            .replace("CALL_IC2(", "CALL_IC2%s(" % sfx))
             o.append(ln)
         o.append("}")
         return o
@@ -1467,6 +1824,62 @@ class Lifter:
     def is_term(self, i):
         g = set(i.groups)
         return i.mnemonic in ("call", "loop", "jecxz") or x86.X86_GRP_JUMP in g or x86.X86_GRP_RET in g
+
+    @staticmethod
+    def inline_import(imp):
+        impl = imp.lower()
+        if impl.endswith("!interlockedincrement"):
+            return ("{ uint32_t p_ = M32(esp); esp += 4; "
+                    "eax = __atomic_add_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }")
+        if impl.endswith("!interlockeddecrement"):
+            return ("{ uint32_t p_ = M32(esp); esp += 4; "
+                    "eax = __atomic_sub_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }")
+        if impl.endswith("!interlockedexchange"):
+            return ("{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
+                    "eax = __atomic_exchange_n((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }")
+        if impl.endswith("!interlockedexchangeadd"):
+            return ("{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
+                    "eax = __atomic_fetch_add((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }")
+        if impl.endswith("!interlockedcompareexchange"):
+            return ("{ uint32_t p_ = M32(esp), x_ = M32(esp + 4), exp_ = M32(esp + 8); esp += 12; "
+                    "__atomic_compare_exchange_n((uint32_t *)(mem_ + p_), &exp_, x_, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
+                    "eax = exp_; }")
+        if impl.endswith("!getcurrentthreadid"):
+            return "eax = M32(c->fs_base + 0x24u);"
+        if impl.endswith("!getlasterror"):
+            return "eax = M32(c->fs_base + 0x34u);"
+        if impl.endswith("!setlasterror"):
+            return "{ uint32_t e_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = e_; }"
+        if impl.endswith("!gettickcount"):
+            return "eax = rt_tick_ms();"
+        if impl.endswith("!queryperformancecounter"):
+            return ("{ uint32_t p_ = M32(esp); esp += 4; uint64_t q_ = rt_cntvct_inline(); "
+                    "M32(p_) = (uint32_t)q_; M32(p_ + 4u) = (uint32_t)(q_ >> 32); eax = 1u; }")
+        if impl.endswith("!tlsgetvalue"):
+            return ("{ uint32_t ti_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = 0; "
+                    "eax = ti_ < 64u ? M32(c->fs_base + 0xE10u + 4u * ti_) : "
+                    "(ti_ < 576u ? M32(c->fs_base + 0x1800u + 4u * (ti_ - 64u)) : 0u); }")
+        if impl.endswith("!entercriticalsection"):
+            return ("{ uint32_t cs_ = M32(esp); esp += 4; uint32_t tid_ = M32(c->fs_base + 0x24u); "
+                    "if (__builtin_expect(__atomic_load_n((uint32_t *)(mem_ + cs_ + 0xCu), __ATOMIC_RELAXED) == tid_, 0)) { "
+                    "M32(cs_ + 8u)++; } else { uint32_t exp_ = 0u; "
+                    "if (__builtin_expect(__atomic_compare_exchange_n((uint32_t *)(mem_ + cs_), &exp_, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) { "
+                    "M32(cs_ + 8u) = 1u; __atomic_store_n((uint32_t *)(mem_ + cs_ + 0xCu), tid_, __ATOMIC_RELAXED); } "
+                    "else { rt_cs_enter_slow(c, cs_); } } }")
+        if impl.endswith("!leavecriticalsection"):
+            return ("{ uint32_t cs_ = M32(esp); esp += 4; uint32_t r_ = M32(cs_ + 8u) - 1u; M32(cs_ + 8u) = r_; "
+                    "if (__builtin_expect(r_ == 0u, 1)) { "
+                    "__atomic_store_n((uint32_t *)(mem_ + cs_ + 0xCu), 0u, __ATOMIC_RELAXED); "
+                    "if (__builtin_expect(__atomic_exchange_n((uint32_t *)(mem_ + cs_), 0u, __ATOMIC_RELEASE) != 1u, 0)) "
+                    "rt_cs_leave_slow(cs_); } }")
+        if impl.endswith("!tryentercriticalsection"):
+            return ("{ uint32_t cs_ = M32(esp); esp += 4; uint32_t tid_ = M32(c->fs_base + 0x24u); "
+                    "if (__atomic_load_n((uint32_t *)(mem_ + cs_ + 0xCu), __ATOMIC_RELAXED) == tid_) { "
+                    "M32(cs_ + 8u)++; eax = 1u; } else { uint32_t exp_ = 0u; "
+                    "if (__atomic_compare_exchange_n((uint32_t *)(mem_ + cs_), &exp_, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { "
+                    "M32(cs_ + 8u) = 1u; __atomic_store_n((uint32_t *)(mem_ + cs_ + 0xCu), tid_, __ATOMIC_RELAXED); eax = 1u; } "
+                    "else { eax = 0u; } } }")
+        return None
 
     def lift_terminator(self, i, nxt):
         mn = i.mnemonic
@@ -1481,49 +1894,26 @@ class Lifter:
                         # setjmp must run in this C frame so a later longjmp can return here
                         return ["{ esp -= 4; M32(esp) = 0x%Xu; %s if (setjmp(*rt_setjmp_slot(c, M32(esp + 4)))) { %s } "
                                 "else { rt_setjmp3(c); %s } }" % (nxt, SPILL_H, RELOAD_H, RELOAD_H)]
-                    impl = imp.lower()
-                    if impl.endswith("!interlockedincrement"):
-                        return ["{ uint32_t p_ = M32(esp); esp += 4; "
-                                "eax = __atomic_add_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }"]
-                    if impl.endswith("!interlockeddecrement"):
-                        return ["{ uint32_t p_ = M32(esp); esp += 4; "
-                                "eax = __atomic_sub_fetch((uint32_t *)(mem_ + p_), 1u, __ATOMIC_SEQ_CST); }"]
-                    if impl.endswith("!interlockedexchange"):
-                        return ["{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
-                                "eax = __atomic_exchange_n((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }"]
-                    if impl.endswith("!interlockedexchangeadd"):
-                        return ["{ uint32_t p_ = M32(esp), v_ = M32(esp + 4); esp += 8; "
-                                "eax = __atomic_fetch_add((uint32_t *)(mem_ + p_), v_, __ATOMIC_SEQ_CST); }"]
-                    if impl.endswith("!interlockedcompareexchange"):
-                        return ["{ uint32_t p_ = M32(esp), x_ = M32(esp + 4), exp_ = M32(esp + 8); esp += 12; "
-                                "__atomic_compare_exchange_n((uint32_t *)(mem_ + p_), &exp_, x_, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
-                                "eax = exp_; }"]
-                    if impl.endswith("!getcurrentthreadid"):
-                        return ["eax = M32(c->fs_base + 0x24u);"]
-                    if impl.endswith("!getlasterror"):
-                        return ["eax = M32(c->fs_base + 0x34u);"]
-                    if impl.endswith("!setlasterror"):
-                        return ["{ uint32_t e_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = e_; }"]
-                    if impl.endswith("!gettickcount"):
-                        return ["eax = rt_tick_ms();"]
-                    if impl.endswith("!queryperformancecounter"):
-                        return ["{ uint32_t p_ = M32(esp); esp += 4; uint64_t q_ = rt_cntvct_inline(); "
-                                "M32(p_) = (uint32_t)q_; M32(p_ + 4u) = (uint32_t)(q_ >> 32); eax = 1u; }"]
-                    if impl.endswith("!tlsgetvalue"):
-                        return ["{ uint32_t ti_ = M32(esp); esp += 4; M32(c->fs_base + 0x34u) = 0; "
-                                "eax = ti_ < 64u ? M32(c->fs_base + 0xE10u + 4u * ti_) : "
-                                "(ti_ < 576u ? M32(c->fs_base + 0x1800u + 4u * (ti_ - 64u)) : 0u); }"]
+                    inl = self.inline_import(imp)
+                    if inl:
+                        return [inl]
             if direct:
                 return [self.call_direct(op.imm & 0xFFFFFFFF, nxt)]
             t = self.get(i, op, 4)
             # 2-entry polymorphic per-site inline cache (zero register spills on lifted C++ vtable calls)
-            return ["{ uint32_t t_ = %s; CALL_IC2(t_, 0x%Xu); }" % (t, nxt)]
+            return ["{ uint32_t t_ = %s; XMM_SP(); CALL_IC2(t_, 0x%Xu); XMM_RL(); }" % (t, nxt)]
         if x86.X86_GRP_RET in i.groups:
             n = op.imm if op else 0
             return ["esp += %d; %s return;" % (4 + n, SPILL_D)]
         if mn == "jmp":
             if op.type == x86.X86_OP_IMM:
-                return [self.goto(op.imm & 0xFFFFFFFF)]
+                tgt = op.imm & 0xFFFFFFFF
+                imp = import_via(tgt)
+                if imp:
+                    inl = self.inline_import(imp)
+                    if inl:
+                        return ["{ esp += 4; %s %s return; }" % (inl, SPILL_D)]
+                return [self.goto(tgt)]
             if i.address in jump_tables:
                 tgts = sorted({t for t in jump_tables[i.address] if t in self.block_starts})
                 if tgts:
@@ -1533,7 +1923,11 @@ class Lifter:
                 return [self.indirect_jump(i, self.get(i, op, 4))]
             if op.type == x86.X86_OP_MEM and not op.mem.base and not op.mem.index and \
                     (op.mem.disp & 0xFFFFFFFF) in iat:
-                return ["{ %s RT_CALL_BRIDGE(M32(0x%Xu)); return; }" % (SPILL_D, op.mem.disp & 0xFFFFFFFF)]
+                disp = op.mem.disp & 0xFFFFFFFF
+                inl = self.inline_import(iat[disp])
+                if inl:
+                    return ["{ esp += 4; %s %s return; }" % (inl, SPILL_D)]
+                return ["{ %s RT_CALL_BRIDGE(M32(0x%Xu)); return; }" % (SPILL_D, disp)]
             return [self.indirect_jump(i, self.get(i, op, 4))]
         if mn == "loop":
             return ["if (--ecx) %s" % self.goto(op.imm), self.goto(nxt)]
@@ -1563,12 +1957,20 @@ def main():
     all_funcs = set(funcs)
     for rnd in range(3):
         good.clear()
+        xmm_funcs = 0
+        x87_funcs = 0
+        x87_ops = 0
         for fa, blocks in sorted(funcs.items()):
             if fa in failed:
                 continue
             try:
                 L = Lifter(fa, blocks, all_funcs)
                 good[fa] = (L.emit(), L.calls)
+                if L.used_xmm:
+                    xmm_funcs += 1
+                if L.max_xst:
+                    x87_funcs += 1
+                    x87_ops += L.x87_ssa_ops
             except Unsupported as ex:
                 failed[fa] = str(ex)
         new_all = set(good)
@@ -1579,7 +1981,8 @@ def main():
     for v in failed.values():
         k = v.split()[0] + " " + v.split()[1] if len(v.split()) > 1 else v
         reasons[k] = reasons.get(k, 0) + 1
-    print("lifted", len(good), "rejected", len(failed))
+    print("lifted", len(good), "rejected", len(failed),
+          "xmm_ssa_funcs", xmm_funcs, "x87_ssa_funcs", x87_funcs, "x87_ssa_ops", x87_ops)
     print(sorted(reasons.items(), key=lambda x: -x[1])[:30])
 
     names = sorted(good)

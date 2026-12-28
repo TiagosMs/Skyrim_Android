@@ -224,6 +224,10 @@ static inline uint16_t fstatus(CPU *c) {
     return (uint16_t)((c->c3 << 14) | ((c->top & 7) << 11) | (c->c2 << 10) |
                       (c->c1 << 9) | (c->c0 << 8));
 }
+static inline uint16_t fstatus_d(CPU *c, uint32_t d) {
+    return (uint16_t)((c->c3 << 14) | (((c->top - d) & 7) << 11) | (c->c2 << 10) |
+                      (c->c1 << 9) | (c->c0 << 8));
+}
 static inline double fround(CPU *c, double v) {
     uint32_t rc = (c->fpu_cw >> 10) & 3u;
     if (__builtin_expect(rc == 0, 1)) return nearbyint(v);

@@ -460,8 +460,13 @@ static void B_IDirect3DDevice9_GetTextureStageState(CPU *c) {
 
 static void B_IDirect3DDevice9_SetTextureStageState(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t stage = ARG(1), type = ARG(2), val = ARG(3);
+    bool cached = stage < 8u && type < 32u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.tss_valid[stage] & (1u << type)) && g_d3d9_sc.tss_val[stage][type] == val)
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetTextureStageState", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetTextureStageState, ARG(1), ARG(2), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetTextureStageState, stage, type, val);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.tss_valid[stage] |= (1u << type); g_d3d9_sc.tss_val[stage][type] = val; }
     RET((uint32_t)r, 4);
 }
 
@@ -682,8 +687,15 @@ static void B_IDirect3DDevice9_GetVertexShaderConstantF(CPU *c) {
 
 static void B_IDirect3DDevice9_SetVertexShaderConstantI(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t start = ARG(1), count = ARG(3);
+    const void *src = GPTR(ARG(2));
+    bool cached = src && count > 0 && start + count <= 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && D3D9StateCache::cf_range_same(&g_d3d9_sc.vs_ci_valid, g_d3d9_sc.vs_ci, start, count, src))
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetVertexShaderConstantI", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShaderConstantI, ARG(1), GPTR(ARG(2)), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShaderConstantI, start, (const int *)src, count);
+    if (cached && SUCCEEDED(r))
+        D3D9StateCache::cf_range_store(&g_d3d9_sc.vs_ci_valid, g_d3d9_sc.vs_ci, start, count, src);
     RET((uint32_t)r, 4);
 }
 
@@ -696,8 +708,15 @@ static void B_IDirect3DDevice9_GetVertexShaderConstantI(CPU *c) {
 
 static void B_IDirect3DDevice9_SetVertexShaderConstantB(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t start = ARG(1), count = ARG(3);
+    const BOOL *src = (const BOOL *)GPTR(ARG(2));
+    bool cached = src && count > 0 && start + count <= 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && D3D9StateCache::cb_range_same(g_d3d9_sc.vs_cb_valid, g_d3d9_sc.vs_cb_val, start, count, src))
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetVertexShaderConstantB", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShaderConstantB, ARG(1), GPTR(ARG(2)), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetVertexShaderConstantB, start, src, count);
+    if (cached && SUCCEEDED(r))
+        D3D9StateCache::cb_range_store(g_d3d9_sc.vs_cb_valid, g_d3d9_sc.vs_cb_val, start, count, src);
     RET((uint32_t)r, 4);
 }
 
@@ -737,8 +756,13 @@ static void B_IDirect3DDevice9_GetStreamSource(CPU *c) {
 
 static void B_IDirect3DDevice9_SetStreamSourceFreq(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t st = ARG(1), freq = ARG(2);
+    bool cached = st < 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && (g_d3d9_sc.stream_freq_valid & (1u << st)) && g_d3d9_sc.stream_freq_val[st] == freq)
+        RET(D3D_OK, 3);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetStreamSourceFreq", 2);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetStreamSourceFreq, ARG(1), ARG(2));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetStreamSourceFreq, st, freq);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.stream_freq_valid |= (1u << st); g_d3d9_sc.stream_freq_val[st] = freq; }
     RET((uint32_t)r, 3);
 }
 
@@ -823,8 +847,15 @@ static void B_IDirect3DDevice9_GetPixelShaderConstantF(CPU *c) {
 
 static void B_IDirect3DDevice9_SetPixelShaderConstantI(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t start = ARG(1), count = ARG(3);
+    const void *src = GPTR(ARG(2));
+    bool cached = src && count > 0 && start + count <= 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && D3D9StateCache::cf_range_same(&g_d3d9_sc.ps_ci_valid, g_d3d9_sc.ps_ci, start, count, src))
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetPixelShaderConstantI", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShaderConstantI, ARG(1), GPTR(ARG(2)), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShaderConstantI, start, (const int *)src, count);
+    if (cached && SUCCEEDED(r))
+        D3D9StateCache::cf_range_store(&g_d3d9_sc.ps_ci_valid, g_d3d9_sc.ps_ci, start, count, src);
     RET((uint32_t)r, 4);
 }
 
@@ -837,8 +868,15 @@ static void B_IDirect3DDevice9_GetPixelShaderConstantI(CPU *c) {
 
 static void B_IDirect3DDevice9_SetPixelShaderConstantB(CPU *c) {
     IDirect3DDevice9 *self = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t start = ARG(1), count = ARG(3);
+    const BOOL *src = (const BOOL *)GPTR(ARG(2));
+    bool cached = src && count > 0 && start + count <= 16u && g_d3d9_sc.begin_owner_check(self);
+    if (cached && D3D9StateCache::cb_range_same(g_d3d9_sc.ps_cb_valid, g_d3d9_sc.ps_cb_val, start, count, src))
+        RET(D3D_OK, 4);
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetPixelShaderConstantB", 3);
-    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShaderConstantB, ARG(1), GPTR(ARG(2)), ARG(3));
+    auto r = bridge_call(self, &IDirect3DDevice9::SetPixelShaderConstantB, start, src, count);
+    if (cached && SUCCEEDED(r))
+        D3D9StateCache::cb_range_store(g_d3d9_sc.ps_cb_valid, g_d3d9_sc.ps_cb_val, start, count, src);
     RET((uint32_t)r, 4);
 }
 

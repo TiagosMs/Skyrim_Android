@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.26%20APEX-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.27%20ULTRA-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
 [![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
 [![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
 [![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
@@ -28,34 +28,37 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 
 ---
 
-## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.26 APEX`)
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.27 ULTRA`)
 
-### 1. Recompilador Estático, ABI ARM64 & Compilação (`v0.23` – `v0.25 APEX`)
+### 1. Recompilador Estático, SSA XMM/x87, ABI ARM64 & Compilação (`v0.23` – `v0.27 ULTRA`)
+- **Promoção SSA de XMM (NEON) e x87 (`tools/lift.py`)**:
+  - **2.870 funções SSE/XMM** em `TESV.exe` promovidas para registradores locais NEON (`xmm0..xmm7` em `q0..q7`), eliminando acessos em memória a `c->xmm[]` dentro de loops de skinning/física/culling.
+  - **12.176 funções / 225.781 operações x87** em `TESV.exe` (+100.369 em `d3dx9_42.dll`) promovidas via análise balanceada por bloco básico para variáveis locais `double xst_0..xst_7` (`d0..d7` / `s0..s7`), eliminando acessos a `c->top` e `c->st[]`.
 - **ABI ARM64 de Registradores Fixos + Locais SSA (`reg_abi_arm64.S`, `lift_prelude.h`)**:
   - `x20..x28` carregam `CPU*`, `MEM` e `eax..esi` através de todas as **90.390 funções levantadas** com `__attribute__((preserve_none))`, eliminando spills/reloads em memória entre chamadas guest.
   - Dentro de cada função, `eax..esi` operam como variáveis locais SSA puras (desbloqueando LICM, GVN, CSE e vetorização do LLVM e evitando bugs de especulação do Clang 21 em registradores reservados).
   - Trampolins out-of-line (`rt_call_bridge`, `rt_thunk_bridge`, `rt_ic2_miss_bridge`) centralizam chamadas de host/thunk/IC-miss, reduzindo drasticamente o tamanho do código gerado.
-- **`LOOP_BARRIER()` Inteligente (-83,4%)**: reduzido de 56.043 para 9.277 pontos (mantido apenas em spin-waits reais), liberando otimizações de loop e vetorização NEON em loops computacionais e de skinning.
-- **Análise de Dead-Flags & Win32 APIs Inline**: eliminação de cálculos redundantes de flags x86 e **4.032 sites inline** diretos para `Interlocked*`, `TlsGetValue`, `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `GetTickCount`, `QueryPerformanceCounter` e `RDTSC` (`cntvct_el0`).
+- **`LOOP_BARRIER()` Pointer-Invariant (-92,9%)**: reduzido de 56.043 → 9.277 → **3.974 pontos** (mantido apenas em loops com cargas compartilhadas de endereço invariante), liberando otimizações de loop e vetorização NEON em loops de strings, hashes, arrays e skinning.
+- **Win32 APIs Inline (`call` + `jmp [iat]`) & CriticalSection Futex Direto (`kernel32.c`, `lift.py`)**:
+  - Eliminação de dead-flags e inlining direto tanto em chamadas `call` quanto em tail-thunks `jmp [iat]` (eliminando ~2,88B chamadas em `shim_InterlockedCompareExchange`) para `Interlocked*`, `TlsGetValue`, `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `GetTickCount`, `QueryPerformanceCounter`, `RDTSC` (`cntvct_el0`) e `Enter/Leave/TryEnterCriticalSection`.
+  - `CRITICAL_SECTION` reescrita sobre **futex Linux 3-estados direto** na memória guest (292 `EnterCS` + 380 `LeaveCS` inline em 1 `casa`/`swpl` LSE sem contenção), eliminando 100% do overhead de `cs_get()` (716M) e `pthread_mutex_t`.
 - **HLE Nativo ARMv8.2-A (`runtime/skyrim_hle_lifted.c`)**:
-  - `BSCRC32` (`0xD6AD70`) substituído pela instrução de hardware **`CRC32B`** (1 ciclo).
-  - `NiPoint3::Dot` (`0x472550`) com **FMA ARM64** direto.
-  - `memset`, `memcpy` e `memmove` do CRT estático redirecionados para **libc NEON** com 0 spills.
-  - `zlib 1.2.3` (descompressão de BSAs e saves) via **`libz` nativa** e matemática SSE/`d3dx9` acelerada em **NEON**.
-- **ThinLTO + PGO Real On-Device + ExtTSP**:
+  - Top hotspots reais do PGO convertidos para C/ARM64 nativo com zero spills: `strcat_s` (`0xF5372D`, 4,44B), `strcpy_s` (`0xF52394`, 3,84B), `_stricmp` (`0xF52591`, 3,70B), `BSCRC16` (`0xA50620`, 2,81B), `BSCRC32_mapped` (`0xA4A4E0`, 2,66B), `memcpy_s` (`0xF52317`, 1,17B) e `_getptd`/`_getptd_noexit` (`0xF5D79F`/`0xF5D818`, eliminando ~3,0B transições TLS/IC).
+  - `BSCRC32` (`0xD6AD70`) substituído pela instrução de hardware **`CRC32B`** (1 ciclo), `NiPoint3::Dot` (`0x472550`) com **FMA ARM64**, `memset`/`memcpy`/`memmove` via **libc NEON** e `zlib 1.2.3` via **`libz` nativa**.
+- **ThinLTO + PGO Real On-Device + ExtTSP + `--symbol-ordering-file` (`tools/gen_symbol_order.py`)**:
   - Compilação direcionada para **ARMv8.2-A** (`-march=armv8.2-a+crc+lse+rcpc+dotprod+fp16 -mtune=cortex-a77`), `-fno-plt`, `-fvisibility=hidden`, `--gc-sections`, `--icf=safe`, `--pack-dyn-relocs=android+relr` e `-Oz` nos módulos frios (`d3dx9`, `bink`, `x3da`).
-  - Pipeline completo de **PGO real no dispositivo** (`-PlbPgoGen=ON` → captura em Whiterun 3D com **101.495 funções** e **323,6 bilhões** de execuções em `libmain.so` + `libdxvk_d3d9.so` → build final `-PlbThinLto=ON -PlbPgoUse=...` com layout de blocos **ExtTSP**).
+  - Pipeline completo de **PGO real no dispositivo** (`-PlbPgoGen=ON` → captura em Whiterun 3D com **101.495 funções** e **323,6 bilhões** de execuções) + **ordenação de símbolos LLD** (`main_order.txt` 34.683 + `dxvk_order.txt` 1.380), empacotando o núcleo quente contiguamente no início de `.text` para maximizar hits em L1i (64 KB) e iTLB no Cortex-A77.
 
-### 2. Pipeline Gráfico, DXVK-Async & Qualcomm SGSR v1 (`v0.21` – `v0.26 APEX`)
-- **DXVK-Async (Zero Shader Stutter)**: compilação assíncrona sob demanda de pipelines gráficos nos 3 compiler threads (núcleos Little) e `vkCreateGraphicsPipelines()` totalmente **lock-free** (eliminando contenção no spinlock da thread de render).
-- **Persistência Automática do `VkPipelineCache`**: gravação periódica em background (a cada 20s) + flush no `onPause` do Android (`dxvk_save_pipeline_cache`), evitando recompilar shaders do zero ao reabrir o jogo.
+### 2. Pipeline Gráfico, DXVK-Async & Qualcomm SGSR v1 (`v0.21` – `v0.27 ULTRA`)
+- **`RecursiveSpinlock` Inline via `tpidr_el0` (`sync_recursive.h`)**: no ARM64, o lock recursivo do `D3D9DeviceEx::LockDevice()` lê `mrs tpidr_el0` (1 ciclo) + `casa` LSE inline em 4 instruções, eliminando ~1,96B chamadas a `this_thread::get_id()` / `RecursiveSpinlock::lock/unlock`.
+- **DXVK-Async & Bootstrap de Cache Pré-Aquecido (`DriverManager.java`)**: compilação assíncrona sob demanda nos 3 compiler threads (núcleos Little), `vkCreateGraphicsPipelines()` **lock-free**, gravação periódica do `VkPipelineCache` (20s + `onPause`) e suporte a bootstrap automático de `assets/skyrim.dxvk-cache` no primeiro boot.
 - **Metrônomo Pré-Present (Frame Pacing 30/40/60 FPS)**: limitador (`FpsLimiter::delay`) executado **antes** de `vkQueuePresentKHR` com compensação simétrica de desvio, entregando frames em ritmo exato de `33,33 ms` (alinhado 4:1 a telas 120 Hz) enquanto a GPU renderiza em paralelo.
 - **Qualcomm SGSR v1 (1-Pass Spatial Upscaler)**: shader SPIR-V nativo integrado ao `DxvkSwapchainBlitter` (`dxvk_present_frag_sgsr.frag`), fazendo upscale edge-directed de `540p`/`720p` → `1080p` em 1 única passagem na GPU com custo ~0 FPS e nitidez muito superior ao bilinear.
 - **Hardware Composer (HWC) Upscaling**: redimensionamento de backbuffer via `ANativeWindow_setBuffersGeometry`, delegando a escala ao DPU do display com zero custo de GPU.
-- **D3D9 Bridge Otimizada (`runtime/d3d9_bridge.*`)**:
+- **D3D9 Bridge Otimizada (`runtime/d3d9_bridge.*`, `runtime/hud_screen.cpp`)**:
   - `com_host()` inline (era o 6º maior hotspot de CPU do processo).
-  - **Cache shadow de constantes float VS (256×vec4) e PS (224×vec4)**, eliminando uploads duplicados e churn de descritores Vulkan.
-  - Tabela flat O(1) de 32 slots (`g_fast_shadows`) e `std::unordered_map` no lugar de `std::map` no espelhamento de Vertex/Index Buffers.
+  - **Cache shadow completo de estado D3D9**: `RenderState`, `SamplerState`, `Texture`, `TextureStageState`, `StreamSource`, `StreamSourceFreq`, `Indices`, `VertexDeclaration`, `VertexShader`, `PixelShader`, `Viewport`, `ScissorRect` e constantes VS/PS (`ConstantF`, `ConstantI`, `ConstantB`).
+  - `shadow_end` com high-water mark (`g_fast_shadow_hi`: 1 iteração vs 32, -97% de varreduras em `Unlock`) e `std::unordered_map` no espelhamento de Vertex/Index Buffers.
 - **Precisão FP16 & Correções Visuais**:
   - Shaders DXSO otimizados com FP16 (`relaxed precision`) para maior throughput na Adreno 650.
   - Correção de **glitch gráfico no rosto de NPCs** (FaceGen).
@@ -159,10 +162,12 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 # 2) Jogue ~60s em mundo aberto (o watchdog grava cache/sky_*.profraw automaticamente),
-#    extraia e mescle o perfil:
+#    extraia, mescle o perfil e gere os arquivos de ordenação de símbolos LLD:
 llvm-profdata merge -output=../pgo/skyrim.profdata sky_*.profraw
+python3 ../tools/gen_symbol_order.py --profdata ../pgo/skyrim.profdata \
+  --llvm-profdata llvm-profdata --out-main ../pgo/main_order.txt --out-dxvk ../pgo/dxvk_order.txt
 
-# 3) Build final com ThinLTO + PGO + ExtTSP
+# 3) Build final com ThinLTO + PGO + ExtTSP + --symbol-ordering-file
 ./gradlew assembleDebug -PndkVersion=29.0.14206865 -PlbGenJobs=3 \
   -PlbThinLto=ON -PlbPgoUse=../pgo/skyrim.profdata
 ```

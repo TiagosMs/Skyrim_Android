@@ -8,6 +8,8 @@ void rt_call_ic(CPU *c, uint32_t t, const FnEntry **cache);
 void rt_call_ic2(CPU *c, uint32_t t, const FnEntry **c0, const FnEntry **c1);
 jmp_buf *rt_setjmp_slot(CPU *c, uint32_t guest_jb);
 void rt_setjmp3(CPU *c);
+__attribute__((cold)) void rt_cs_enter_slow(CPU *c, uint32_t cs);
+__attribute__((cold)) void rt_cs_leave_slow(uint32_t cs);
 
 static inline uint8_t *rt_mem_base(void) { return MEM; }
 

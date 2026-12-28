@@ -14,7 +14,11 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -596,80 +600,85 @@ SHIM(TlsSetValue) {
     RET(ARG(0) < TLS_SLOTS, 2);
 }
 
-/* ===================== critical sections ===================== */
-#define MAX_CS 65536
-static pthread_mutex_t *g_cs[MAX_CS];
-static int g_ncs;
-static uint32_t g_cs_free[MAX_CS];  /* ids released by DeleteCriticalSection */
-static int g_ncs_free;
-
-static pthread_mutex_t *cs_get(CPU *c, uint32_t cs) {
-    uint32_t id = M32(cs + 0x10);
-    if (id == 0 || id > (uint32_t)g_ncs || M32(cs + 0x14) != 0xC5C5C5C5u) {
-        /* not initialised through us; initialise lazily */
-        pthread_mutex_lock(&g_tlock);
-        id = M32(cs + 0x10);
-        if (id == 0 || id > (uint32_t)g_ncs || M32(cs + 0x14) != 0xC5C5C5C5u) {
-            if (g_ncs_free) id = g_cs_free[--g_ncs_free];
-            else {
-                if (g_ncs >= MAX_CS) rt_fatal("too many critical sections");
-                pthread_mutexattr_t a;
-                pthread_mutexattr_init(&a);
-                pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-                void *mp = NULL;
-                if (posix_memalign(&mp, 64, 64) != 0) mp = malloc(sizeof(pthread_mutex_t));
-                g_cs[g_ncs] = (pthread_mutex_t *)mp;
-                pthread_mutex_init(g_cs[g_ncs], &a);
-                pthread_mutexattr_destroy(&a);
-                id = ++g_ncs;
+/* ===================== critical sections (direct futex) =====================
+ * Guest CRITICAL_SECTION (24 bytes):
+ *   +0x00: atomic uint32_t futex state (0=unlocked, 1=locked uncontended, 2=contended)
+ *   +0x04: spin count (InitializeCriticalSectionAndSpinCount)
+ *   +0x08: RecursionCount (read by MSVC CRT)
+ *   +0x0C: OwningThread (guest TID = TEB+0x24, always >= 1)
+ * Fast paths are inlined directly into lifted code (tools/lift.py); slow paths
+ * below run only under actual contention, eliminating 100% of cs_get & thunk overhead. */
+__attribute__((cold)) void rt_cs_enter_slow(CPU *c, uint32_t cs) {
+    uint32_t tid = M32(c->fs_base + 0x24u);
+    uint32_t *st = (uint32_t *)(MEM + cs);
+    uint32_t spin = M32(cs + 4u) & 0x00FFFFFFu;
+    if (spin == 0) spin = 32;
+    else if (spin > 128) spin = 128;
+    for (uint32_t i = 0; i < spin; i++) {
+        if (__atomic_load_n(st, __ATOMIC_RELAXED) == 0u) {
+            uint32_t exp = 0u;
+            if (__atomic_compare_exchange_n(st, &exp, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                M32(cs + 8u) = 1u;
+                __atomic_store_n((uint32_t *)(MEM + cs + 0xCu), tid, __ATOMIC_RELAXED);
+                return;
             }
-            M32(cs + 0x10) = id;
-            M32(cs + 0x14) = 0xC5C5C5C5u;
         }
-        pthread_mutex_unlock(&g_tlock);
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
-    return g_cs[id - 1];
+    while (__atomic_exchange_n(st, 2u, __ATOMIC_ACQUIRE) != 0u) {
+#ifdef __linux__
+        syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, 2u, NULL, NULL, 0);
+#else
+        sched_yield();
+#endif
+    }
+    M32(cs + 8u) = 1u;
+    __atomic_store_n((uint32_t *)(MEM + cs + 0xCu), tid, __ATOMIC_RELAXED);
+}
+
+__attribute__((cold)) void rt_cs_leave_slow(uint32_t cs) {
+#ifdef __linux__
+    syscall(SYS_futex, (uint32_t *)(MEM + cs), FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#else
+    (void)cs;
+#endif
 }
 
 SHIM(InitializeCriticalSection) {
     memset(MEM + ARG(0), 0, 24);
-    cs_get(c, ARG(0));
     RET(0, 1);
 }
 SHIM(DeleteCriticalSection) {
-    uint32_t cs = ARG(0), id = M32(cs + 0x10);
-    pthread_mutex_lock(&g_tlock);
-    if (id && id <= (uint32_t)g_ncs && M32(cs + 0x14) == 0xC5C5C5C5u) {
-        M32(cs + 0x10) = 0;
-        M32(cs + 0x14) = 0;
-        g_cs_free[g_ncs_free++] = id;  /* the mutex is unlocked; reuse it as is */
-    }
-    pthread_mutex_unlock(&g_tlock);
+    memset(MEM + ARG(0), 0, 24);
     RET(0, 1);
 }
 SHIM(EnterCriticalSection) {
     uint32_t cs = ARG(0);
-    pthread_mutex_t *m = cs_get(c, cs);
-    if (pthread_mutex_trylock(m) != 0) {
-        uint32_t spin = M32(cs + 4) & 0x00FFFFFFu;
-        if (spin > 256) spin = 256;
-        int got = 0;
-        for (uint32_t i = 0; i < spin; i++) {
-#if defined(__aarch64__)
-            __asm__ volatile("yield");
-#endif
-            if (pthread_mutex_trylock(m) == 0) { got = 1; break; }
+    uint32_t tid = M32(TEB(c) + 0x24);
+    if (__atomic_load_n((uint32_t *)(MEM + cs + 0xCu), __ATOMIC_RELAXED) == tid) {
+        M32(cs + 8)++;
+    } else {
+        uint32_t exp = 0u;
+        if (__atomic_compare_exchange_n((uint32_t *)(MEM + cs), &exp, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            M32(cs + 8) = 1u;
+            __atomic_store_n((uint32_t *)(MEM + cs + 0xCu), tid, __ATOMIC_RELAXED);
+        } else {
+            rt_cs_enter_slow(c, cs);
         }
-        if (!got) pthread_mutex_lock(m);
     }
-    M32(cs + 8)++; /* RecursionCount, read by some CRT code */
-    M32(cs + 0xC) = M32(TEB(c) + 0x24);
     RET(0, 1);
 }
 SHIM(LeaveCriticalSection) {
     uint32_t cs = ARG(0);
-    if (--M32(cs + 8) == 0) M32(cs + 0xC) = 0;
-    pthread_mutex_unlock(cs_get(c, cs));
+    uint32_t r = M32(cs + 8) - 1u;
+    M32(cs + 8) = r;
+    if (r == 0u) {
+        __atomic_store_n((uint32_t *)(MEM + cs + 0xCu), 0u, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n((uint32_t *)(MEM + cs), 0u, __ATOMIC_RELEASE) != 1u)
+            rt_cs_leave_slow(cs);
+    }
     RET(0, 1);
 }
 
@@ -2814,15 +2823,22 @@ SHIM(GetFullPathNameW) {
 
 SHIM(TryEnterCriticalSection) {
     uint32_t cs = ARG(0);
-    if (pthread_mutex_trylock(cs_get(c, cs))) RET(0, 1);
-    M32(cs + 8)++;
-    M32(cs + 0xC) = M32(TEB(c) + 0x24);
-    RET(1, 1);
+    uint32_t tid = M32(TEB(c) + 0x24);
+    if (__atomic_load_n((uint32_t *)(MEM + cs + 0xCu), __ATOMIC_RELAXED) == tid) {
+        M32(cs + 8)++;
+        RET(1, 1);
+    }
+    uint32_t exp = 0u;
+    if (__atomic_compare_exchange_n((uint32_t *)(MEM + cs), &exp, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        M32(cs + 8) = 1u;
+        __atomic_store_n((uint32_t *)(MEM + cs + 0xCu), tid, __ATOMIC_RELAXED);
+        RET(1, 1);
+    }
+    RET(0, 1);
 }
 SHIM(InitializeCriticalSectionAndSpinCount) {
     memset(MEM + ARG(0), 0, 24);
     M32(ARG(0) + 4) = ARG(1);
-    cs_get(c, ARG(0));
     RET(1, 2);
 }
 SHIM(GetModuleFileNameW) {

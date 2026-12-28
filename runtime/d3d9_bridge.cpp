@@ -610,15 +610,18 @@ struct Shadow { uint32_t guest; void *host; size_t size; DWORD flags; bool persi
 std::map<std::pair<void *, uint32_t>, std::vector<Shadow>> g_shadows;
 std::mutex g_shadow_lock;
 
-/* Fast flat lock table avoids std::map + std::vector heap allocations on every Lock/Unlock. */
+/* Fast flat lock table avoids std::map + std::vector heap allocations on every Lock/Unlock.
+ * g_fast_shadow_hi tracks the high-water mark so shadow_end scans 1 slot instead of 32 (~551M -> 17M iters). */
 constexpr int FAST_SHADOW_SLOTS = 32;
 struct FastShadow { void *obj; uint32_t sub; Shadow s; bool used; };
 FastShadow g_fast_shadows[FAST_SHADOW_SLOTS];
+int g_fast_shadow_hi = 0;
 
 static inline void shadow_push_locked(void *obj, uint32_t sub, const Shadow &s) {
     for (int i = 0; i < FAST_SHADOW_SLOTS; i++) {
         if (!g_fast_shadows[i].used) {
             g_fast_shadows[i] = {obj, sub, s, true};
+            if (i + 1 > g_fast_shadow_hi) g_fast_shadow_hi = i + 1;
             return;
         }
     }
@@ -664,11 +667,13 @@ bool shadow_end(void *obj, uint32_t sub) {
         std::lock_guard<std::mutex> l(g_shadow_lock);
         pthread_t self = pthread_self();
         int fallback = -1;
-        for (int i = FAST_SHADOW_SLOTS - 1; i >= 0; i--) {
+        for (int i = g_fast_shadow_hi - 1; i >= 0; i--) {
             if (g_fast_shadows[i].used && g_fast_shadows[i].obj == obj && g_fast_shadows[i].sub == sub) {
                 if (pthread_equal(g_fast_shadows[i].s.th, self)) {
                     s = g_fast_shadows[i].s;
                     g_fast_shadows[i].used = false;
+                    while (g_fast_shadow_hi > 0 && !g_fast_shadows[g_fast_shadow_hi - 1].used)
+                        g_fast_shadow_hi--;
                     found = true;
                     break;
                 }
@@ -678,6 +683,8 @@ bool shadow_end(void *obj, uint32_t sub) {
         if (!found && fallback >= 0) {
             s = g_fast_shadows[fallback].s;
             g_fast_shadows[fallback].used = false;
+            while (g_fast_shadow_hi > 0 && !g_fast_shadows[g_fast_shadow_hi - 1].used)
+                g_fast_shadow_hi--;
             found = true;
         }
         if (!found) {
@@ -729,7 +736,7 @@ void shadow_flush(void *obj) {
         for (auto &kv : g_persist) {
             if (kv.first.first != obj) continue;
             bool locked = g_shadows.count(kv.first) != 0;
-            for (int i = 0; !locked && i < FAST_SHADOW_SLOTS; i++)
+            for (int i = 0; !locked && i < g_fast_shadow_hi; i++)
                 if (g_fast_shadows[i].used && g_fast_shadows[i].obj == obj && g_fast_shadows[i].sub == kv.first.second)
                     locked = true;
             if (!locked) todo.push_back({MEM + kv.second.guest, kv.second.upload});

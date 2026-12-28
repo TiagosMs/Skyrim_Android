@@ -377,6 +377,7 @@ void B_IDirect3DDevice9_SetRenderTarget(CPU *c) {
         g_on_rt = false;  // the menu draws into a target of its own (filters)
     }
     g_d3d9_sc.tex_valid = 0;
+    g_d3d9_sc.vp_valid = false;
     RET((uint32_t)d->SetRenderTarget(ARG(1), s), 3);
 }
 void B_IDirect3DDevice9_SetDepthStencilSurface(CPU *c) {
@@ -405,9 +406,15 @@ void B_IDirect3DDevice9_SetViewport(CPU *c) {
         g_guest_vp = *v;
         D3DVIEWPORT9 s = *v;
         scale_vp(&s);
+        g_d3d9_sc.vp_valid = false;
         RET((uint32_t)d->SetViewport(&s), 2);
     }
-    RET((uint32_t)d->SetViewport(v), 2);
+    bool cached = v && g_d3d9_sc.begin_owner_check(d);
+    if (cached && g_d3d9_sc.vp_valid && memcmp(&g_d3d9_sc.vp_val, v, sizeof *v) == 0)
+        RET(D3D_OK, 2);
+    HRESULT r = d->SetViewport(v);
+    if (cached && SUCCEEDED(r)) { g_d3d9_sc.vp_val = *v; g_d3d9_sc.vp_valid = true; }
+    RET((uint32_t)r, 2);
 }
 void B_IDirect3DDevice9_GetViewport(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
@@ -422,9 +429,15 @@ void B_IDirect3DDevice9_SetScissorRect(CPU *c) {
         g_guest_sc = *r;
         RECT s = *r;
         scale_rect(&s);
+        g_d3d9_sc.sc_valid = false;
         RET((uint32_t)d->SetScissorRect(&s), 2);
     }
-    RET((uint32_t)d->SetScissorRect(r), 2);
+    bool cached = r && g_d3d9_sc.begin_owner_check(d);
+    if (cached && g_d3d9_sc.sc_valid && memcmp(&g_d3d9_sc.sc_val, r, sizeof *r) == 0)
+        RET(D3D_OK, 2);
+    HRESULT hr = d->SetScissorRect(r);
+    if (cached && SUCCEEDED(hr)) { g_d3d9_sc.sc_val = *r; g_d3d9_sc.sc_valid = true; }
+    RET((uint32_t)hr, 2);
 }
 void B_IDirect3DDevice9_GetScissorRect(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
