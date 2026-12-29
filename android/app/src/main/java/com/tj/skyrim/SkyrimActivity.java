@@ -4,6 +4,7 @@ import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.app.Presentation;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
@@ -11,8 +12,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.system.Os;
 import android.view.Display;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
@@ -22,7 +26,11 @@ import java.util.Date;
 import java.util.List;
 import org.libsdl.app.SDLActivity;
 
-public class SkyrimActivity extends SDLActivity {
+public class SkyrimActivity extends SDLActivity implements InGameMenuOverlay.Host {
+    private InGameMenuOverlay quickMenu;
+    private File gameDir;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+
     @Override
     protected String[] getLibraries() {
         return new String[] { "SDL2", "dxvk_d3d9", "main" };
@@ -38,6 +46,9 @@ public class SkyrimActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         saveLastExit();
+        String gamePath = getIntent().getStringExtra("game");
+        gameDir = (gamePath != null && !gamePath.isEmpty()) ? new File(gamePath) : null;
+
         SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
         if (!prefs.getBoolean("migrated_r11_off_v24", false)) {
             prefs.edit().putBoolean("adv_r11g11b10f", false).putBoolean("migrated_r11_off_v24", true).apply();
@@ -56,18 +67,181 @@ public class SkyrimActivity extends SDLActivity {
                 prefs.getBoolean("adv_fp16", true),
                 prefs.getBoolean("adv_tu_noconform", true));
         super.onCreate(savedInstanceState);
+        if (!mBrokenLibraries) {
+            try { nativeBindActivity(); } catch (Throwable ignored) {}
+            if (mLayout != null) {
+                quickMenu = new InGameMenuOverlay(this, mLayout, gameDir, this);
+            }
+        }
         if (BuildConfig.DUAL) startHudScreen();
     }
 
     @Override
     protected void onDestroy() {
+        if (!mBrokenLibraries) {
+            try { nativeUnbindActivity(); } catch (Throwable ignored) {}
+        }
         if (hudScreen != null) { hudScreen.dismiss(); hudScreen = null; }
         super.onDestroy();
     }
 
-    // ---- Dual build: the HUD on the second display (runtime/hud_screen.cpp) ----
+    @Override
+    public void onBackPressed() {
+        if (quickMenu != null) {
+            quickMenu.toggle();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (quickMenu != null) {
+            if (quickMenu.isOpen()) {
+                return quickMenu.handleKeyEvent(event);
+            }
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) quickMenu.toggle();
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (quickMenu != null && quickMenu.isOpen()) {
+            return quickMenu.handleMotionEvent(ev);
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    /* Invoked from native runtime (input.c Select+Start chord) on any thread. */
+    public void onNativeToggleMenu() {
+        uiHandler.post(() -> {
+            if (quickMenu != null) quickMenu.toggle();
+        });
+    }
+
+    // ---- InGameMenuOverlay.Host ----
+    @Override
+    public void onMenuVisibilityChanged(boolean open) {
+        if (!mBrokenLibraries) {
+            try { nativeSetMenuOpen(open); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onApplyLiveSettings(int fpsLimit, int fpsMode, int fpsCorner,
+                                    boolean sgsr, boolean muted,
+                                    boolean touchOn, boolean autoHideTouch,
+                                    boolean nintendo, int deadzonePct,
+                                    boolean invertY, boolean rumble, boolean combos) {
+        if (!mBrokenLibraries) {
+            try {
+                nativeApplyLiveSettings(fpsLimit, fpsMode, fpsCorner, sgsr, muted,
+                        touchOn, autoHideTouch, nintendo, deadzonePct, invertY, rumble, combos);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onQuickSave() {
+        if (!mBrokenLibraries) {
+            try { nativeTriggerQuickSave(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onQuickLoad() {
+        if (!mBrokenLibraries) {
+            try { nativeTriggerQuickLoad(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onToggleConsole() {
+        if (!mBrokenLibraries) {
+            try { nativeToggleConsole(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public float[] queryPerfStats() {
+        if (mBrokenLibraries) return null;
+        try { return nativeGetPerfStats(); } catch (Throwable ignored) { return null; }
+    }
+
+    @Override
+    public void onExitToLauncher(boolean saveFirst, boolean restartAfter) {
+        new Thread(() -> {
+            if (saveFirst && !mBrokenLibraries) {
+                long before = latestSaveMtime(gameDir);
+                try { nativeTriggerQuickSave(); } catch (Throwable ignored) {}
+                long deadline = System.currentTimeMillis() + 3500L;
+                boolean saved = false;
+                while (System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
+                    if (latestSaveMtime(gameDir) > before) {
+                        saved = true;
+                        // Give Skyrim 400 ms to finish closing and flushing the .ess file
+                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                        break;
+                    }
+                }
+                final String msg = saved ? "Save concluído · Voltando ao Launcher..."
+                                         : "Voltando ao Launcher...";
+                uiHandler.post(() -> { if (quickMenu != null) quickMenu.showToast(msg, 0); });
+            }
+            if (!mBrokenLibraries) {
+                try { nativePrepareExit(); } catch (Throwable ignored) {}
+            }
+            uiHandler.post(() -> {
+                Intent i = new Intent(SkyrimActivity.this, LauncherActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                i.putExtra("from_game", true);
+                i.putExtra("restart_game", restartAfter);
+                startActivity(i);
+                finish();
+                // Terminate only this isolated :game process so next launch starts clean
+                uiHandler.postDelayed(() -> Process.killProcess(Process.myPid()), 180);
+            });
+        }, "game-exit").start();
+    }
+
+    private static long latestSaveMtime(File dir) {
+        File saves = SaveManager.savesDir(dir);
+        if (saves == null || !saves.isDirectory()) return 0L;
+        File[] files = saves.listFiles();
+        if (files == null) return 0L;
+        long max = 0L;
+        for (File f : files) {
+            if (f.isFile() && f.getName().toLowerCase().endsWith(".ess")) {
+                long m = f.lastModified();
+                if (m > max) max = m;
+            }
+        }
+        return max;
+    }
+
+    // ---- Native JNI hooks (runtime/ingame_menu.cpp & runtime/hud_screen.cpp) ----
+    private native void nativeBindActivity();
+    private native void nativeUnbindActivity();
+    private static native void nativeSetMenuOpen(boolean open);
+    private static native void nativeApplyLiveSettings(
+            int fpsLimit, int fpsMode, int fpsCorner,
+            boolean sgsr, boolean muted,
+            boolean touchOn, boolean autoHideTouch,
+            boolean nintendo, int deadzonePct,
+            boolean invertY, boolean rumble, boolean combos);
+    private static native void nativeTriggerQuickSave();
+    private static native void nativeTriggerQuickLoad();
+    private static native void nativeToggleConsole();
+    private static native void nativePrepareExit();
+    private static native float[] nativeGetPerfStats();
     static native void nativeHudSurface(android.view.Surface surface);
 
+    // ---- Dual build: the HUD on the second display (runtime/hud_screen.cpp) ----
     private Presentation hudScreen;
     private DisplayManager displays;
 

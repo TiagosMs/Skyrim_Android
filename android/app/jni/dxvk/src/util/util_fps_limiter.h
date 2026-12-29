@@ -74,6 +74,7 @@ namespace dxvk {
 
     bool            m_initialized     = false;
     bool            m_envOverride     = false;
+    int             m_appliedLiveFps  = -1;
 
     NtTimerDuration m_sleepGranularity = NtTimerDuration::zero();
     NtTimerDuration m_sleepThreshold   = NtTimerDuration::zero();

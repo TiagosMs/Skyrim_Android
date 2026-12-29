@@ -49,6 +49,7 @@ float g_stick_x, g_stick_y;   // knob offset, -1..1
 bool g_available, g_decided, g_seen, g_was_on;
 bool g_touch_on = true;       // the player's choice, kept in <save>/touch.cfg
 bool g_auto_hide_touch = true; // hide touch controls automatically while a physical gamepad is active
+volatile int g_touch_menu_open = 0;
 int g_fps_mode = 0;           // 0=off, 1=FPS, 2=FPS+ms, 3=DXVK full (handled via env in main.c)
 int g_fps_corner = 0;         // 0=top-right, 1=top-left, 2=bottom-right, 3=bottom-left
 float g_fps_val = 0.0f, g_ms_val = 0.0f;
@@ -155,8 +156,37 @@ extern "C" void touch_cycle_fps_mode(void) {
     LOG("hud: cycled FPS overlay mode -> %d", g_fps_mode);
 }
 
+extern "C" void touch_set_menu_open(int open) {
+    __atomic_store_n(&g_touch_menu_open, open ? 1 : 0, __ATOMIC_RELEASE);
+    if (open) {
+        for (auto &f : g_fingers) f.used = false;
+        g_stick_x = g_stick_y = 0;
+        g_buttons = 0;
+        input_set_virtual(0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+extern "C" void touch_set_fps_overlay(int mode, int corner) {
+    if (mode < 0) mode = 0;
+    if (mode > 3) mode = 3;
+    if (corner < 0) corner = 0;
+    if (corner > 3) corner = 3;
+    g_fps_mode = mode;
+    g_fps_corner = corner;
+}
+
+extern "C" void touch_set_controls(int touch_on, int auto_hide) {
+    g_touch_on = touch_on != 0;
+    g_auto_hide_touch = auto_hide != 0;
+}
+
+extern "C" void touch_get_perf(float *fps, float *ms) {
+    if (fps) *fps = g_fps_val;
+    if (ms) *ms = g_ms_val;
+}
+
 extern "C" void touch_handle_event(const SDL_Event *e) {
-    if (!available()) return;
+    if (!available() || __atomic_load_n(&g_touch_menu_open, __ATOMIC_ACQUIRE)) return;
     bool on = enabled();
     float x, y;
     SDL_FingerID id;

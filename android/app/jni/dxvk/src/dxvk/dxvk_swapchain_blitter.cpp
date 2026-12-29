@@ -1,5 +1,12 @@
 #include "dxvk_swapchain_blitter.h"
+#include <atomic>
 #include <cstdlib>
+
+static std::atomic<int> g_live_sgsr_override{-1};
+
+extern "C" __attribute__((visibility("default"))) void dxvk_set_sgsr(int on) {
+  g_live_sgsr_override.store(on ? 1 : 0, std::memory_order_release);
+}
 
 #include <dxvk_present_frag.h>
 #include <dxvk_present_frag_blit.h>
@@ -51,7 +58,9 @@ namespace dxvk {
     bool sameSize = dstRect.extent == srcRect.extent;
     bool isUpscale = dstRect.extent.width > srcRect.extent.width
                   || dstRect.extent.height > srcRect.extent.height;
-    const Rc<DxvkShader>& blitFs = (m_useSgsr && isUpscale && m_fsSgsr != nullptr) ? m_fsSgsr : m_fsBlit;
+    int sgsrOv = g_live_sgsr_override.load(std::memory_order_relaxed);
+    bool useSgsr = (sgsrOv >= 0) ? (sgsrOv != 0) : m_useSgsr;
+    const Rc<DxvkShader>& blitFs = (useSgsr && isUpscale && m_fsSgsr != nullptr) ? m_fsSgsr : m_fsBlit;
     bool usedResolveImage = false;
 
     if (srcView->imageInfo().sampleCount == VK_SAMPLE_COUNT_1_BIT) {

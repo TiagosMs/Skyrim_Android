@@ -1103,6 +1103,12 @@ static void aa_ring_push(const float *src, uint32_t frames) {
     __atomic_store_n(&g_aa.wr, w + frames, __ATOMIC_RELEASE);
 }
 
+static volatile int g_aa_muted = 0;
+
+void xaudio2_set_muted(int muted) {
+    __atomic_store_n(&g_aa_muted, muted ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 static aaudio_data_callback_result_t aa_data_cb(AAudioStream *stream, void *ud, void *audioData, int32_t numFrames) {
     (void)stream; (void)ud;
     float *dst = (float *)audioData;
@@ -1138,6 +1144,8 @@ static aaudio_data_callback_result_t aa_data_cb(AAudioStream *stream, void *ud, 
         if (rem > ramp)
             memset(dst + (size_t)(take + ramp) * 2, 0, sizeof(float) * 2 * (size_t)(rem - ramp));
     }
+    if (__atomic_load_n(&g_aa_muted, __ATOMIC_RELAXED))
+        memset(dst, 0, sizeof(float) * 2 * (size_t)want);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -1242,6 +1250,7 @@ void xaudio2_set_suspended(int suspended) {
 }
 #else
 void xaudio2_set_suspended(int suspended) { (void)suspended; }
+void xaudio2_set_muted(int muted) { (void)muted; }
 #endif
 
 static void *engine_main(void *arg) {

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <thread>
 #ifdef __ANDROID__
 #include <time.h>
@@ -9,6 +10,14 @@
 #include "util_string.h"
 
 #include "./log/log.h"
+
+static std::atomic<int> g_live_fps_override{-1};
+
+extern "C" __attribute__((visibility("default"))) void dxvk_set_target_fps(int fps) {
+  if (fps < 0) fps = 0;
+  if (fps > 240) fps = 240;
+  g_live_fps_override.store(fps, std::memory_order_release);
+}
 
 namespace dxvk {
   
@@ -56,6 +65,17 @@ namespace dxvk {
 
   void FpsLimiter::delay(bool vsyncEnabled) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
+
+    int liveFps = g_live_fps_override.load(std::memory_order_acquire);
+    if (liveFps >= 0 && liveFps != m_appliedLiveFps) {
+      m_appliedLiveFps = liveFps;
+      m_targetInterval = liveFps > 0
+        ? NtTimerDuration(int64_t(double(NtTimerDuration::period::den) / double(liveFps)))
+        : NtTimerDuration::zero();
+      m_deviation = NtTimerDuration::zero();
+      if (isEnabled() && !m_initialized)
+        initialize();
+    }
 
     if (!isEnabled())
       return;

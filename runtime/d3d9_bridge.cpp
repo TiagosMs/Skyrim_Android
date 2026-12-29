@@ -517,6 +517,28 @@ static void bisect_present(void) {
     g_bisect = g_frame >= g_bisect_from && g_frame < g_bisect_from + 160;
 }
 
+#ifdef __ANDROID__
+static std::atomic<int> g_live_target_fps{-1};
+
+extern "C" void d3d9_set_target_fps(int fps) {
+    if (fps < 0) fps = 0;
+    if (fps > 240) fps = 240;
+    g_live_target_fps.store(fps, std::memory_order_release);
+    SDL_Window *win = (SDL_Window *)platform_window();
+    if (!win) return;
+    SDL_SysWMinfo wmInfo;
+    SDL_VERSION(&wmInfo.version);
+    if (!SDL_GetWindowWMInfo(win, &wmInfo) || !wmInfo.info.android.window) return;
+    using PFN_SetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+    static PFN_SetFrameRate pSetFrameRate =
+        reinterpret_cast<PFN_SetFrameRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    if (pSetFrameRate) {
+        pSetFrameRate(wmInfo.info.android.window, (float)fps,
+                      fps > 0 ? 1 /* FIXED_SOURCE */ : 0 /* DEFAULT */);
+    }
+}
+#endif
+
 void B_IDirect3DDevice9_Present(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     if (g_trace_from < 0) {
@@ -536,12 +558,13 @@ void B_IDirect3DDevice9_Present(CPU *c) {
     HRESULT hr = d->Present((const RECT *)GPTR(ARG(1)), dst, nullptr, (const RGNDATA *)GPTR(ARG(4)));
 #ifdef __ANDROID__
     {
-        static int s_target_fps = -1;
-        if (s_target_fps < 0) {
+        int target = g_live_target_fps.load(std::memory_order_relaxed);
+        if (target < 0) {
             const char *fr = getenv("DXVK_FRAME_RATE");
-            s_target_fps = fr ? atoi(fr) : 0;
+            target = fr ? atoi(fr) : 0;
+            g_live_target_fps.store(target, std::memory_order_relaxed);
         }
-        rt_adpf_report_frame(s_target_fps);
+        rt_adpf_report_frame(target);
     }
 #endif
     platform_present_hook();

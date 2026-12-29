@@ -25,7 +25,12 @@ static int g_invert_y = 0;
 static int g_rumble_on = 1;
 static int g_combos_on = 1;
 static int g_phys_active = 0; /* set on physical pad input, cleared by touch screen tap */
+static volatile int g_menu_open = 0;
 
+void input_set_menu_open(int open) {
+    __atomic_store_n(&g_menu_open, open ? 1 : 0, __ATOMIC_RELEASE);
+    g_packet++;
+}
 void input_set_nintendo(int on) { g_nintendo = on; g_packet++; }
 void input_set_combos(int on) { g_combos_on = on != 0; }
 void input_set_controller_opts(int deadzone_pct, int invert_y, int rumble_on) {
@@ -271,6 +276,28 @@ static void fill_state(int idx, uint32_t g) {
         if (g_virt.rt > rt) rt = g_virt.rt;
         if (g_virt.lx || g_virt.ly) { lx = g_virt.lx; ly = g_virt.ly; }
         if (g_virt.rx || g_virt.ry) { rx = g_virt.rx; ry = g_virt.ry; }
+
+        /* Universal handheld shortcut: Select + Start (0x0020 | 0x0010) toggles In-Game Quick Menu */
+        {
+            static int s_prev_menu_chord = 0;
+            static uint32_t s_last_menu_ms = 0;
+            int menu_chord = ((b & 0x0030u) == 0x0030u);
+            if (menu_chord && !s_prev_menu_chord) {
+                uint32_t now = SDL_GetTicks();
+                if (now - s_last_menu_ms >= 400u) {
+                    extern void ingame_notify_toggle_menu(void);
+                    s_last_menu_ms = now;
+                    ingame_notify_toggle_menu();
+                }
+            }
+            s_prev_menu_chord = menu_chord;
+            if (menu_chord) b &= (uint16_t)~0x0030u;
+        }
+
+        /* While In-Game Menu overlay is open, isolate Skyrim from all controller input */
+        if (__atomic_load_n(&g_menu_open, __ATOMIC_ACQUIRE)) {
+            b = 0; lt = 0; rt = 0; lx = ly = rx = ry = 0;
+        }
 
         /* In-game handheld combos while holding Select/Back (0x0020):
          * Select+LB = Quicksave (F5), Select+RB = Quickload (F9),

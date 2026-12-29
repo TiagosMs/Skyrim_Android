@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.28%20TBDR%20%2B%20ULTRA-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.29%20In--Game%20Menu%20%2B%20TBDR-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
 [![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
 [![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
 [![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
@@ -28,7 +28,7 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 
 ---
 
-## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.28`)
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.29`)
 
 ### 1. Recompilador Estático, SSA XMM/x87, ABI ARM64 & Compilação (`v0.23` – `v0.28`)
 - **Promoção SSA de XMM (NEON) e x87 (`tools/lift.py`)**:
@@ -95,7 +95,12 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
   - Detecção e divisão automática de pacotes **FOMOD / multi-opção** em módulos individuais.
   - Ativar/desativar mods individualmente, reordenar prioridade, detectar conflitos de arquivos e validar masters TES4 (`.esp`/`.esm`), com suporte completo a tradução PT-BR (incluindo Main Menu) e dublagem.
 
-### 6. Compatibilidade & Launcher Console OLED (`v0.1` – `v0.25`)
+### 6. Menu Rápido In-Game, Processo `:game` & Launcher Console OLED (`v0.1` – `v0.29`)
+- **Menu Rápido In-Game (`InGameMenuOverlay.java`, `runtime/ingame_menu.cpp`, `v0.29`)**:
+  - Abre a qualquer momento via **`Select + Start`** no controle, botão **Voltar** do Android ou pílula discreta **`MENU`** no topo da tela; navegação completa por D-Pad/Analógico/A/B e toque, com isolamento automático de input do jogo enquanto aberto.
+  - **Ajustes em tempo real (sem sair do jogo)**: Limite de FPS (24/30/40/45/50/60/livre via `dxvk_set_target_fps` + ADPF), **Qualcomm SGSR v1** ao vivo (`dxvk_set_sgsr`), modo/posição do contador de FPS/ms, silenciar áudio AAudio instantâneo, controles touch, auto-ocultar touch, layout Nintendo, zona morta, inverter Y, vibração e atalhos `Select+Botão`.
+  - **Ajustes de próxima sessão + ações rápidas**: Resolução interna, sombras, espaçamento da grama, FOV, HWC, FP16 e VSync com botão **"Salvar e Reiniciar Jogo"**, além de atalhos diretos para **Salvar (F5)**, **Carregar (F9)** e **Console (`~`)**.
+  - **Salvar e Sair p/ Launcher (`android:process=":game"`)**: dispara Quicksave (`F5`), aguarda a gravação e flush do `.ess` em `Saves/`, grava o `VkPipelineCache`, sincroniza todas as configurações alteradas de volta ao `LauncherActivity` (`ingame_sync.properties`) e encerra apenas o processo isolado `:game` para garantir reabertura limpa.
 - **Suporte a Cópias Pessoais / DRM-Free**: aceita qualquer cópia 32-bit desempacotada de *Skyrim* (2011 / Legendary Edition) sem trava SHA-1 exclusiva da Steam (além de `TESV_unpacked.exe`), com `applicationId` próprio (`com.tiagosms.skyrim`) para instalação paralela ao app original.
 - **Launcher em 5 Abas (Design Console OLED)**:
   - **Jogar**: card interativo com último save `.ess` detectado, pills de perfil ativo (`SGSR`, `HWC`, `FP16`, driver, FPS) e boot em 1 toque.

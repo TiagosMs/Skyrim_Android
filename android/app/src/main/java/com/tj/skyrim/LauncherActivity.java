@@ -185,6 +185,15 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         return best;
     }
 
+    private final Runnable delayedRestartRunnable = this::play;
+
+    private void scheduleCleanRestart() {
+        View decor = getWindow().getDecorView();
+        decor.removeCallbacks(delayedRestartRunnable);
+        // Wait for isolated :game process to self-terminate (~180 ms) before spawning fresh :game
+        decor.postDelayed(delayedRestartRunnable, 650);
+    }
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -193,17 +202,93 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         if (!prefs.getBoolean("migrated_r11_off_v24", false)) {
             prefs.edit().putBoolean("adv_r11g11b10f", false).putBoolean("migrated_r11_off_v24", true).apply();
         }
+        boolean autoRestart = applyIngameSyncIfPresent();
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         buildUi();
         selectTab(TAB_PLAY, false);
         refreshAll();
+        if (autoRestart || getIntent().getBooleanExtra("restart_game", false)) {
+            getIntent().removeExtra("restart_game");
+            scheduleCleanRestart();
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        boolean autoRestart = applyIngameSyncIfPresent();
+        syncUiFromPrefs();
+        refreshAll();
+        if (autoRestart || (intent != null && intent.getBooleanExtra("restart_game", false))) {
+            if (intent != null) intent.removeExtra("restart_game");
+            scheduleCleanRestart();
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         if (inputManager != null) inputManager.registerInputDeviceListener(this, null);
+        if (applyIngameSyncIfPresent()) {
+            syncUiFromPrefs();
+            scheduleCleanRestart();
+        } else {
+            syncUiFromPrefs();
+        }
         refreshAll();
+    }
+
+    /* Reads <game>/port/save/ingame_sync.properties written by the isolated :game process
+     * so all live and next-session tweaks made inside the In-Game Menu persist cleanly. */
+    private boolean applyIngameSyncIfPresent() {
+        String folder = prefs.getString("folder", null);
+        if (folder == null || folder.isEmpty()) return false;
+        File syncFile = new File(new File(folder, "port/save"), "ingame_sync.properties");
+        if (!syncFile.isFile()) return false;
+        boolean wantRestart = false;
+        try {
+            java.util.Properties p = new java.util.Properties();
+            try (FileInputStream in = new FileInputStream(syncFile)) {
+                p.load(in);
+            }
+            SharedPreferences.Editor e = prefs.edit();
+            String[] intKeys = {"fps_limit", "fps_mode", "fps_corner", "deadzone", "res", "shadow", "ini_grass", "ini_fov"};
+            for (String k : intKeys) {
+                String v = p.getProperty(k);
+                if (v != null) {
+                    try { e.putInt(k, Integer.parseInt(v.trim())); } catch (NumberFormatException ignored) {}
+                }
+            }
+            String[] boolKeys = {"adv_sgsr", "touch", "auto_hide_touch", "nintendo", "invert_y", "rumble",
+                    "pad_combos", "adv_hwc", "adv_fp16", "vsync"};
+            for (String k : boolKeys) {
+                String v = p.getProperty(k);
+                if (v != null) e.putBoolean(k, Boolean.parseBoolean(v.trim()));
+            }
+            e.putInt("profile_card", -1);
+            e.commit();
+            wantRestart = "1".equals(p.getProperty("restart_game"));
+        } catch (Throwable ignored) {
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            syncFile.delete();
+        }
+        return wantRestart;
+    }
+
+    private void syncUiFromPrefs() {
+        for (Map.Entry<String, LauncherUi.StepperRow> en : steppers.entrySet()) {
+            String k = en.getKey();
+            if (prefs.contains(k)) en.getValue().setSelected(prefs.getInt(k, en.getValue().getSelected()), false);
+        }
+        for (Map.Entry<String, Switch> en : switches.entrySet()) {
+            String k = en.getKey();
+            if (prefs.contains(k)) en.getValue().setChecked(prefs.getBoolean(k, en.getValue().isChecked()));
+        }
+        if (fovSlider != null && prefs.contains("ini_fov")) fovSlider.setValue(prefs.getInt("ini_fov", 80));
+        if (grassSlider != null && prefs.contains("ini_grass")) grassSlider.setValue(prefs.getInt("ini_grass", 65));
+        refreshPresetCardHighlight();
     }
 
     @Override
@@ -2437,7 +2522,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     }
 
     // ---- Save choices & Launch ----
-    private void saveChoices() {
+    private void saveChoices() { saveChoices(false); }
+
+    private void saveChoices(boolean sync) {
         SharedPreferences.Editor e = prefs.edit();
         for (Map.Entry<String, LauncherUi.StepperRow> s : steppers.entrySet())
             e.putInt(s.getKey(), s.getValue().getSelected());
@@ -2445,7 +2532,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             e.putBoolean(s.getKey(), s.getValue().isChecked());
         if (fovSlider != null) e.putInt("ini_fov", fovSlider.getValue());
         if (grassSlider != null) e.putInt("ini_grass", grassSlider.getValue());
-        e.apply();
+        if (sync) e.commit();
+        else e.apply();
     }
 
     private int sel(String k) {
@@ -2460,7 +2548,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
 
     private void play() {
         if (!hasStorage()) { pendingPlay = true; requestStorage(); return; }
-        saveChoices();
+        saveChoices(true);
         String folder = prefs.getString("folder", null);
         File gameDir = new File(folder);
         File save = new File(gameDir, "port/save");
