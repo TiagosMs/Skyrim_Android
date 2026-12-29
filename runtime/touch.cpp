@@ -22,6 +22,8 @@ extern "C" void input_set_virtual(uint16_t buttons, int16_t lx, int16_t ly, int1
 extern "C" int input_physical_active(void);
 extern "C" void input_notify_touch(void);
 extern "C" void input_set_controller_opts(int deadzone_pct, int invert_y, int rumble_on);
+extern "C" void lockon_set_enabled(int on);
+extern "C" int lockon_tick(float *out_sx, float *out_sy);
 
 namespace {
 // Layout in units of screen height, anchored to a corner (ax, ay in {0,1}).
@@ -427,17 +429,65 @@ void draw_fps_overlay(IDirect3DDevice9 *d, float w, float h) {
         d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * gn, gv, sizeof(Vtx));
     }
 }
+static void draw_lockon_reticle(IDirect3DDevice9 *d, float sx, float sy, float w, float h) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    float t = (float)(ts.tv_sec & 1023) + (float)ts.tv_nsec * 1e-9f;
+    float pulse = 1.0f + 0.07f * sinf(t * 5.2f);
+
+    // 1. Soft contrast circle + Forged-Gold ring + bright ivory core (using g_tex circle sprite)
+    if (g_tex) {
+        Vtx cv[6 * 4];
+        int cn = 0;
+        float r_outer = 0.021f * pulse;
+        quad(cv + 6 * cn++, sx, sy, r_outer * 1.18f, w, h, 0x98080B10); // dark halo
+        quad(cv + 6 * cn++, sx, sy, r_outer,         w, h, 0xE8D4AF6A); // forged gold ring
+        quad(cv + 6 * cn++, sx, sy, r_outer * 0.68f, w, h, 0xA80B0E15); // inner cutout
+        quad(cv + 6 * cn++, sx, sy, r_outer * 0.28f, w, h, 0xFFFFF6DC); // center pinpoint
+        d->SetTexture(0, g_tex);
+        d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * cn, cv, sizeof(Vtx));
+    }
+
+    // 2. Crisp 4 cardinal Dark Souls ticks (N/S/E/W)
+    float cx = sx * w, cy = sy * h;
+    float rpx = 0.021f * pulse * h;
+    float tk = std::max(2.0f, h * 0.0028f);
+    float ln = rpx * 0.58f;
+    float gap = rpx * 0.78f;
+    Vtx tv[6 * 8];
+    int tn = 0;
+    uint32_t dark = 0xC0080B10, gold = 0xFFF2D694;
+    // Dark outline + Gold ticks (Top, Bottom, Left, Right)
+    rect_px(tv, tn, 8, cx - tk - 1, cy - gap - ln - 1, cx + tk + 1, cy - gap + 1, dark);
+    rect_px(tv, tn, 8, cx - tk - 1, cy + gap - 1,      cx + tk + 1, cy + gap + ln + 1, dark);
+    rect_px(tv, tn, 8, cx - gap - ln - 1, cy - tk - 1, cx - gap + 1, cy + tk + 1, dark);
+    rect_px(tv, tn, 8, cx + gap - 1,      cy - tk - 1, cx + gap + ln + 1, cy + tk + 1, dark);
+    rect_px(tv, tn, 8, cx - tk, cy - gap - ln, cx + tk, cy - gap, gold);
+    rect_px(tv, tn, 8, cx - tk, cy + gap,      cx + tk, cy + gap + ln, gold);
+    rect_px(tv, tn, 8, cx - gap - ln, cy - tk, cx - gap, cy + tk, gold);
+    rect_px(tv, tn, 8, cx + gap,      cy - tk, cx + gap + ln, cy + tk, gold);
+    d->SetTexture(0, nullptr);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * tn, tv, sizeof(Vtx));
+}
 } // namespace
 
 void touch_draw(IDirect3DDevice9 *d) {
     bool want_fps = (g_fps_mode == 1 || g_fps_mode == 2);
     if (want_fps) update_fps_stats();
+    float lock_sx = 0.5f, lock_sy = 0.5f;
+    bool want_lock = (lockon_tick(&lock_sx, &lock_sy) != 0);
     bool avail = available();
     bool on = avail && enabled();
     bool want_kbd = avail && (!g_auto_hide_touch || !input_physical_active());
     bool want_cross = avail && hud_screen_crosshair();
     // True early-out: zero D3D9 state churn or render-pass split when nothing is visible.
-    if (!on && !want_kbd && !want_cross && !want_fps) return;
+    if (!on && !want_kbd && !want_cross && !want_fps && !want_lock) return;
 
     IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr;
     if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
@@ -445,8 +495,8 @@ void touch_draw(IDirect3DDevice9 *d) {
     bb->GetDesc(&desc);
     float w = (float)desc.Width, h = (float)desc.Height;
     g_aspect = w / h;
-    if ((on || want_kbd || want_cross) && !g_tex) make_texture(d);
-    if ((on || want_kbd || want_cross) && !g_tex && !want_fps) { bb->Release(); return; }
+    if ((on || want_kbd || want_cross || want_lock) && !g_tex) make_texture(d);
+    if ((on || want_kbd || want_cross) && !g_tex && !want_fps && !want_lock) { bb->Release(); return; }
 
     // Minimal targeted save/restore instead of D3DSBT_ALL (avoids 1000+ state/matrix/constant copies).
     IDirect3DVertexShader9 *old_vs = nullptr;
@@ -559,6 +609,7 @@ void touch_draw(IDirect3DDevice9 *d) {
         }
         if (n > 0) d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * n, v, sizeof(Vtx));
     }
+    if (want_lock) draw_lockon_reticle(d, lock_sx, lock_sy, w, h);
     if (want_fps) draw_fps_overlay(d, w, h);
     d->EndScene();
 
@@ -999,12 +1050,13 @@ extern "C" void touch_setup_guest(void) {
     {
         std::string cp = std::string(g_save_dir) + "/controller.cfg";
         if (FILE *f = fopen(cp.c_str(), "r")) {
-            int dz = 10, inv = 0, rumb = 1, ah = 1, combos = 1;
-            int got = fscanf(f, "%d %d %d %d %d", &dz, &inv, &rumb, &ah, &combos);
+            int dz = 10, inv = 0, rumb = 1, ah = 1, combos = 1, lockon = 1;
+            int got = fscanf(f, "%d %d %d %d %d %d", &dz, &inv, &rumb, &ah, &combos, &lockon);
             if (got >= 1) {
                 input_set_controller_opts(dz, inv, rumb);
                 g_auto_hide_touch = ah != 0;
                 input_set_combos(got >= 5 ? (combos != 0) : 1);
+                lockon_set_enabled(got >= 6 ? (lockon != 0) : 1);
             }
             fclose(f);
         }

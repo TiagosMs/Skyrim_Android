@@ -136,11 +136,12 @@ public class SkyrimActivity extends SDLActivity implements InGameMenuOverlay.Hos
                                     boolean sgsr, boolean muted,
                                     boolean touchOn, boolean autoHideTouch,
                                     boolean nintendo, int deadzonePct,
-                                    boolean invertY, boolean rumble, boolean combos) {
+                                    boolean invertY, boolean rumble, boolean combos,
+                                    boolean lockOn) {
         if (!mBrokenLibraries) {
             try {
                 nativeApplyLiveSettings(fpsLimit, fpsMode, fpsCorner, sgsr, muted,
-                        touchOn, autoHideTouch, nintendo, deadzonePct, invertY, rumble, combos);
+                        touchOn, autoHideTouch, nintendo, deadzonePct, invertY, rumble, combos, lockOn);
             } catch (Throwable ignored) {}
         }
     }
@@ -233,7 +234,7 @@ public class SkyrimActivity extends SDLActivity implements InGameMenuOverlay.Hos
             boolean sgsr, boolean muted,
             boolean touchOn, boolean autoHideTouch,
             boolean nintendo, int deadzonePct,
-            boolean invertY, boolean rumble, boolean combos);
+            boolean invertY, boolean rumble, boolean combos, boolean lockOn);
     private static native void nativeTriggerQuickSave();
     private static native void nativeTriggerQuickLoad();
     private static native void nativeToggleConsole();

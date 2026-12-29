@@ -44,7 +44,8 @@ public final class InGameMenuOverlay {
                                  boolean sgsr, boolean muted,
                                  boolean touchOn, boolean autoHideTouch,
                                  boolean nintendo, int deadzonePct,
-                                 boolean invertY, boolean rumble, boolean combos);
+                                 boolean invertY, boolean rumble, boolean combos,
+                                 boolean lockOn);
         void onQuickSave();
         void onQuickLoad();
         void onToggleConsole();
@@ -59,6 +60,7 @@ public final class InGameMenuOverlay {
     private static final String[] DEADZONES = {"0%", "5%", "10%", "15%", "20%", "25%"};
     private static final int[] DEADZONE_V = {0, 5, 10, 15, 20, 25};
     private static final String[] SHADOWS = {"Desligadas", "Baixa (512)", "Média (1024)", "Alta (2048)", "Ultra (4096)"};
+    private static final String[] CAM_PRESETS = {"Vanilla", "Witcher / Moderna", "God of War", "Souls / Elden"};
     private static final int[] MODE_HEIGHTS = {1080, 900, 720, 648, 576, 540, 480, 432, 360, 288, 270, 216};
     private static final int[][] ASPECT_V = {{16, 9}, {16, 10}, {4, 3}, {21, 9}, {0, 0}};
 
@@ -86,9 +88,9 @@ public final class InGameMenuOverlay {
 
     // Live state
     private int fpsLimitIdx, fpsModeIdx, fpsCornerIdx, deadzoneIdx;
-    private boolean sgsrOn, mutedOn, touchOn, autoHideTouch, nintendoOn, invertYOn, rumbleOn, combosOn;
+    private boolean sgsrOn, mutedOn, touchOn, autoHideTouch, nintendoOn, invertYOn, rumbleOn, combosOn, lockOn;
     // Next-session state
-    private int aspectIdx, resIdx, shadowIdx, grassVal, fovVal;
+    private int aspectIdx, resIdx, shadowIdx, grassVal, fovVal, camPresetIdx;
     private boolean hwcOn, fp16On, vsyncOn;
     private final boolean initialHwcOn;
     private boolean restartDirty = false;
@@ -132,6 +134,7 @@ public final class InGameMenuOverlay {
         invertYOn = prefs.getBoolean("invert_y", false);
         rumbleOn = prefs.getBoolean("rumble", true);
         combosOn = prefs.getBoolean("pad_combos", true);
+        lockOn = prefs.getBoolean("lockon", true);
 
         aspectIdx = clamp(prefs.getInt("aspect", 0), 0, ASPECT_V.length - 1);
         int[][] availModes = computeModes(aspectIdx);
@@ -139,6 +142,7 @@ public final class InGameMenuOverlay {
         shadowIdx = clamp(prefs.getInt("shadow", 2), 0, SHADOWS.length - 1);
         grassVal = clamp(prefs.getInt("ini_grass", 65), 20, 100);
         fovVal = clamp(prefs.getInt("ini_fov", 80), 65, 110);
+        camPresetIdx = clamp(prefs.getInt("cam_preset", 1), 0, CAM_PRESETS.length - 1);
         hwcOn = prefs.getBoolean("adv_hwc", true);
         initialHwcOn = hwcOn;
         fp16On = prefs.getBoolean("adv_fp16", true);
@@ -313,6 +317,11 @@ public final class InGameMenuOverlay {
 
         // Section 2: Instant Live Controls
         LinearLayout ctrlPanel = LauncherUi.panel(ctx, body, "Controles (tempo real)");
+        LauncherUi.switchRow(ctx, ctrlPanel, "Lock-On Dark Souls (R3)",
+                "R3 trava no inimigo · Stick direito troca de alvo", lockOn, val -> {
+            lockOn = val;
+            applyAndPersistLive();
+        });
         LauncherUi.switchRow(ctx, ctrlPanel, "Controles touch na tela", null, touchOn, val -> {
             touchOn = val;
             applyAndPersistLive();
@@ -379,6 +388,14 @@ public final class InGameMenuOverlay {
             markRestartNeeded();
         });
         nextPanel.addView(fovSlider.root);
+
+        LauncherUi.StepperRow camStep = new LauncherUi.StepperRow(
+                ctx, "Câmera 3ª Pessoa", "Witcher / God of War / Souls (ao reiniciar)",
+                CAM_PRESETS, camPresetIdx, idx -> {
+            camPresetIdx = idx;
+            markRestartNeeded();
+        });
+        nextPanel.addView(camStep.root);
 
         hwcSwitch = LauncherUi.switchRow(ctx, nextPanel, "Upscale HWC (0 ms)",
                 "Desative ao usar SGSR v1", hwcOn, val -> {
@@ -574,7 +591,7 @@ public final class InGameMenuOverlay {
         int dzPct = DEADZONE_V[deadzoneIdx];
         host.onApplyLiveSettings(fpsLimit, fpsModeIdx, fpsCornerIdx,
                 sgsrOn, mutedOn, touchOn, autoHideTouch,
-                nintendoOn, dzPct, invertYOn, rumbleOn, combosOn);
+                nintendoOn, dzPct, invertYOn, rumbleOn, combosOn, lockOn);
         persistConfigs(false);
     }
 
@@ -601,10 +618,12 @@ public final class InGameMenuOverlay {
                 .putBoolean("invert_y", invertYOn)
                 .putBoolean("rumble", rumbleOn)
                 .putBoolean("pad_combos", combosOn)
+                .putBoolean("lockon", lockOn)
                 .putInt("res", resIdx)
                 .putInt("shadow", shadowIdx)
                 .putInt("ini_grass", grassVal)
                 .putInt("ini_fov", fovVal)
+                .putInt("cam_preset", camPresetIdx)
                 .putBoolean("adv_hwc", hwcOn)
                 .putBoolean("adv_fp16", fp16On)
                 .putBoolean("vsync", vsyncOn)
@@ -617,7 +636,8 @@ public final class InGameMenuOverlay {
         writeText(new File(save, "touch.cfg"), (touchOn ? "1" : "0") + " " + (nintendoOn ? "1" : "0") + "\n");
         writeText(new File(save, "controller.cfg"),
                 DEADZONE_V[deadzoneIdx] + " " + (invertYOn ? "1" : "0") + " " + (rumbleOn ? "1" : "0")
-                        + " " + (autoHideTouch ? "1" : "0") + " " + (combosOn ? "1" : "0") + "\n");
+                        + " " + (autoHideTouch ? "1" : "0") + " " + (combosOn ? "1" : "0")
+                        + " " + (lockOn ? "1" : "0") + "\n");
         writeText(new File(save, "hud.cfg"),
                 fpsModeIdx + " " + fpsCornerIdx + " " + FPS_LIMIT_V[fpsLimitIdx] + "\n");
         writeSyncProperties(restartAfter);
@@ -639,10 +659,12 @@ public final class InGameMenuOverlay {
         p.setProperty("invert_y", Boolean.toString(invertYOn));
         p.setProperty("rumble", Boolean.toString(rumbleOn));
         p.setProperty("pad_combos", Boolean.toString(combosOn));
+        p.setProperty("lockon", Boolean.toString(lockOn));
         p.setProperty("res", Integer.toString(resIdx));
         p.setProperty("shadow", Integer.toString(shadowIdx));
         p.setProperty("ini_grass", Integer.toString(grassVal));
         p.setProperty("ini_fov", Integer.toString(fovVal));
+        p.setProperty("cam_preset", Integer.toString(camPresetIdx));
         p.setProperty("adv_hwc", Boolean.toString(hwcOn));
         p.setProperty("adv_fp16", Boolean.toString(fp16On));
         p.setProperty("vsync", Boolean.toString(vsyncOn));

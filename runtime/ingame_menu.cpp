@@ -10,6 +10,7 @@ void input_set_menu_open(int open);
 void input_set_nintendo(int on);
 void input_set_combos(int on);
 void input_set_controller_opts(int deadzone_pct, int invert_y, int rumble_on);
+void lockon_set_enabled(int on);
 void touch_set_menu_open(int open);
 void touch_set_fps_overlay(int mode, int corner);
 void touch_set_controls(int touch_on, int auto_hide);
@@ -97,7 +98,7 @@ Java_com_tj_skyrim_SkyrimActivity_nativeApplyLiveSettings(
         jboolean sgsr, jboolean muted,
         jboolean touchOn, jboolean autoHideTouch,
         jboolean nintendo, jint deadzonePct,
-        jboolean invertY, jboolean rumble, jboolean combos) {
+        jboolean invertY, jboolean rumble, jboolean combos, jboolean lockOn) {
     using PfnInt = void (*)(int);
     static PfnInt pSetFps  = (PfnInt)dlsym(RTLD_DEFAULT, "dxvk_set_target_fps");
     static PfnInt pSetSgsr = (PfnInt)dlsym(RTLD_DEFAULT, "dxvk_set_sgsr");
@@ -110,10 +111,11 @@ Java_com_tj_skyrim_SkyrimActivity_nativeApplyLiveSettings(
     input_set_nintendo(nintendo ? 1 : 0);
     input_set_controller_opts((int)deadzonePct, invertY ? 1 : 0, rumble ? 1 : 0);
     input_set_combos(combos ? 1 : 0);
-    LOG("ingame: applied live settings (fps=%d hud=%d/%d sgsr=%d mute=%d touch=%d/%d nint=%d dz=%d invY=%d rumb=%d comb=%d)",
+    lockon_set_enabled(lockOn ? 1 : 0);
+    LOG("ingame: applied live settings (fps=%d hud=%d/%d sgsr=%d mute=%d touch=%d/%d nint=%d dz=%d invY=%d rumb=%d comb=%d lock=%d)",
         (int)fpsLimit, (int)fpsMode, (int)fpsCorner, sgsr ? 1 : 0, muted ? 1 : 0,
         touchOn ? 1 : 0, autoHideTouch ? 1 : 0, nintendo ? 1 : 0, (int)deadzonePct,
-        invertY ? 1 : 0, rumble ? 1 : 0, combos ? 1 : 0);
+        invertY ? 1 : 0, rumble ? 1 : 0, combos ? 1 : 0, lockOn ? 1 : 0);
 }
 
 extern "C" JNIEXPORT void JNICALL

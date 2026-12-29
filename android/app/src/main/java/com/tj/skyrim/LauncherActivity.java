@@ -93,6 +93,9 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
     private static final int[] FPS_LIMIT_V = {0, 24, 30, 40, 45, 50, 60};
     private static final String[] DEADZONES = {"0%", "5%", "10%", "15%", "20%", "25%"};
     private static final int[] DEADZONE_V = {0, 5, 10, 15, 20, 25};
+    private static final String[] CAM_PRESETS = {
+            "Vanilla (Original)", "Ação Moderna (Witcher)", "God of War (Ombro)", "Souls / Elden Ring"
+    };
 
     private SharedPreferences prefs;
     private InputManager inputManager;
@@ -253,7 +256,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                 p.load(in);
             }
             SharedPreferences.Editor e = prefs.edit();
-            String[] intKeys = {"fps_limit", "fps_mode", "fps_corner", "deadzone", "res", "shadow", "ini_grass", "ini_fov"};
+            String[] intKeys = {"fps_limit", "fps_mode", "fps_corner", "deadzone", "res", "shadow", "ini_grass", "ini_fov", "cam_preset"};
             for (String k : intKeys) {
                 String v = p.getProperty(k);
                 if (v != null) {
@@ -261,7 +264,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                 }
             }
             String[] boolKeys = {"adv_sgsr", "touch", "auto_hide_touch", "nintendo", "invert_y", "rumble",
-                    "pad_combos", "adv_hwc", "adv_fp16", "vsync"};
+                    "pad_combos", "lockon", "adv_hwc", "adv_fp16", "vsync"};
             for (String k : boolKeys) {
                 String v = p.getProperty(k);
                 if (v != null) e.putBoolean(k, Boolean.parseBoolean(v.trim()));
@@ -747,6 +750,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addStepper(qualPanel, "fade", "Distância de fade (NPCs/objetos)", null, FADE, 1, p -> markCustomProfile());
 
         qualPanel.addView(LauncherUi.divider(this));
+        addStepper(qualPanel, "cam_preset", "Câmera 3ª Pessoa",
+                "Enquadramento sobre o ombro no Skyrim.ini (0 FPS)", CAM_PRESETS, 1, null);
         fovSlider = new LauncherUi.SliderRow(this, "Campo de visão (FOV)",
                 "Ajusta fDefaultWorldFOV e fDefault1stPersonFOV no Skyrim.ini",
                 65, 105, 5, prefs.getInt("ini_fov", 80), "°",
@@ -941,10 +946,14 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         addSwitch(cfgPanel, "auto_hide_touch", "Ocultar touch ao usar controle físico",
                 "Esconde botões virtuais automaticamente; tocar na tela reexibe", true, null);
 
-        LinearLayout comboPanel = LauncherUi.panel(this, root, "Atalhos rápidos in-game (Combos)");
+        LinearLayout comboPanel = LauncherUi.panel(this, root, "Lock-On & Atalhos rápidos in-game");
+        addSwitch(comboPanel, "lockon", "Lock-On Dark Souls (R3)",
+                "Clique no analógico direito (R3) trava no inimigo; stick direito troca de alvo", true, null);
         addSwitch(comboPanel, "pad_combos", "Ativar combos com Select",
                 "Segure Select + botão abaixo durante o jogo para ações instantâneas", true, null);
         comboPanel.addView(LauncherUi.divider(this));
+        addComboInfoRow(comboPanel, "R3 / Stick Dir", "Travar/Destravar inimigo · Trocar alvo (Lock-On)");
+        addComboInfoRow(comboPanel, "Select + Start", "Abrir/Fechar Menu Rápido In-Game");
         addComboInfoRow(comboPanel, "Select + LB", "Quicksave (F5)");
         addComboInfoRow(comboPanel, "Select + RB", "Quickload (F9)");
         addComboInfoRow(comboPanel, "Select + Y", "Alternar contador de FPS (Off / FPS / FPS + ms)");
@@ -2569,7 +2578,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
                     + (chk("invert_y", false) ? "1" : "0") + " "
                     + (chk("rumble", true) ? "1" : "0") + " "
                     + (chk("auto_hide_touch", true) ? "1" : "0") + " "
-                    + (chk("pad_combos", true) ? "1" : "0") + "\n");
+                    + (chk("pad_combos", true) ? "1" : "0") + " "
+                    + (chk("lockon", true) ? "1" : "0") + "\n");
             writeFile(new File(save, "hud.cfg"),
                     sel("fps_mode") + " " + sel("fps_corner") + " " + FPS_LIMIT_V[sel("fps_limit")] + "\n");
         } catch (Exception ex) {
@@ -2641,6 +2651,39 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             put(ini, "BackgroundLoad", "bSelectivePurgeUnusedOnFastTravel", "1");
             put(ini, "Display", "iPresentInterval", chk("vsync", false) ? "1" : "0");
             put(ini, "Grass", "iMinGrassSize", Integer.toString(prefs.getInt("ini_grass", 65)));
+            // 3rd-person modern camera preset (0=Vanilla, 1=Witcher, 2=God of War, 3=Souls)
+            int camPreset = prefs.getInt("cam_preset", 1);
+            if (camPreset == 0) {
+                ini.remove("Camera");
+            } else {
+                String px, pz, cpx, cpz, cay, hpx, hpz, minD, maxD, fade;
+                if (camPreset == 2) { // God of War / Close Over-the-Shoulder
+                    px = "34.0"; pz = "-10.0"; cpx = "36.0"; cpz = "-8.0"; cay = "-15.0";
+                    hpx = "34.0"; hpz = "8.0"; minD = "85.0"; maxD = "320.0"; fade = "12.0";
+                } else if (camPreset == 3) { // Souls / Elden Ring Pulled-Back
+                    px = "10.0"; pz = "4.0"; cpx = "0.0"; cpz = "10.0"; cay = "-85.0";
+                    hpx = "15.0"; hpz = "15.0"; minD = "130.0"; maxD = "520.0"; fade = "22.0";
+                } else { // 1: Modern Action / Witcher (Default)
+                    px = "24.0"; pz = "-6.0"; cpx = "26.0"; cpz = "-4.0"; cay = "-50.0";
+                    hpx = "30.0"; hpz = "10.0"; minD = "115.0"; maxD = "420.0"; fade = "18.0";
+                }
+                put(ini, "Camera", "fOverShoulderPosX", px);
+                put(ini, "Camera", "fOverShoulderPosZ", pz);
+                put(ini, "Camera", "fOverShoulderCombatPosX", cpx);
+                put(ini, "Camera", "fOverShoulderCombatPosZ", cpz);
+                put(ini, "Camera", "fOverShoulderCombatAddY", cay);
+                put(ini, "Camera", "fOverShoulderHorsePosX", hpx);
+                put(ini, "Camera", "fOverShoulderHorsePosZ", hpz);
+                put(ini, "Camera", "fVanityModeMinDist", minD);
+                put(ini, "Camera", "fVanityModeMaxDist", maxD);
+                put(ini, "Camera", "fMouseWheelZoomSpeed", "10.0");
+                put(ini, "Camera", "fActorFadeOutLimit", fade);
+                put(ini, "Camera", "bDisableAutoVanityMode", "1");
+                put(ini, "Combat", "f1PArrowTiltUpAngle", "0.7");
+                put(ini, "Combat", "f3PArrowTiltUpAngle", "0.7");
+                put(ini, "Combat", "f1PBoltTiltUpAngle", "0.7");
+                put(ini, "Combat", "f3PBoltTiltUpAngle", "0.7");
+            }
             if (perf) {
                 put(ini, "Grass", "iMaxGrassTypesPerTexure", "4");
                 put(ini, "Display", "bRenderSkinnedTrees", "0");

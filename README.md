@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.29%20In--Game%20Menu%20%2B%20TBDR-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.30%20Lock--On%20%2B%20In--Game%20Menu-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
 [![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
 [![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
 [![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
@@ -28,7 +28,7 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 
 ---
 
-## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.29`)
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.30`)
 
 ### 1. Recompilador Estático, SSA XMM/x87, ABI ARM64 & Compilação (`v0.23` – `v0.28`)
 - **Promoção SSA de XMM (NEON) e x87 (`tools/lift.py`)**:
@@ -95,8 +95,14 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
   - Detecção e divisão automática de pacotes **FOMOD / multi-opção** em módulos individuais.
   - Ativar/desativar mods individualmente, reordenar prioridade, detectar conflitos de arquivos e validar masters TES4 (`.esp`/`.esm`), com suporte completo a tradução PT-BR (incluindo Main Menu) e dublagem.
 
-### 6. Menu Rápido In-Game, Processo `:game` & Launcher Console OLED (`v0.1` – `v0.29`)
-- **Menu Rápido In-Game (`InGameMenuOverlay.java`, `runtime/ingame_menu.cpp`, `v0.29`)**:
+### 6. Lock-On Nativo Dark Souls, Câmera Moderna, Menu In-Game & Launcher (`v0.1` – `v0.30`)
+- **Lock-On Nativo ARM64 estilo Dark Souls / Elden Ring (`runtime/lockon.cpp`, `touch.cpp`, `input.c`, `v0.30`)**:
+  - **Zero SKSE / 0 FPS de peso:** lê/atualiza diretamente na memória `MEM` (`PlayerCharacter`, `PlayerCamera`, `ThirdPersonState`, `ProcessLists`, `g_handleTable`, `MenuManager` e matriz `WorldToCam`) na thread principal.
+  - **Controles:** clique em **`R3`** (analógico direito) trava/destrava no inimigo em foco (passando `R3` livre para câmera 1ª/3ª pessoa quando não há alvo); toque no **Analógico Direito Esquerda/Direita** troca de alvo; exclui automaticamente aliados (`IsPlayerTeammate`), prioriza inimigos em combate, troca automaticamente ao abater o alvo e pausa ao abrir menus.
+  - **Mira 3D D3D9:** projeta a altura real da caixa de colisão do alvo (humanoide, lobo, gigante, dragão) e desenha uma mira dourada pulsante sobre o inimigo.
+- **Presets de Câmera 3ª Pessoa (`LauncherActivity.java`, `InGameMenuOverlay.java`, `v0.30`)**:
+  - Seletor nativo no Launcher e Menu In-Game (**Ação Moderna / Witcher**, **God of War / Ombro Próximo**, **Souls / Elden Ring** e **Vanilla**), aplicando `[Camera]` + alinhamento de flechas `[Combat]` no `Skyrim.ini` com 0 custo de FPS.
+- **Menu Rápido In-Game (`InGameMenuOverlay.java`, `runtime/ingame_menu.cpp`, `v0.29` – `v0.30`)**:
   - Abre a qualquer momento via **`Select + Start`** no controle, botão **Voltar** do Android ou pílula discreta **`MENU`** no topo da tela; navegação completa por D-Pad/Analógico/A/B e toque, com isolamento automático de input do jogo enquanto aberto.
   - **Ajustes em tempo real (sem sair do jogo)**: Limite de FPS (24/30/40/45/50/60/livre via `dxvk_set_target_fps` + ADPF), **Qualcomm SGSR v1** ao vivo (`dxvk_set_sgsr`), modo/posição do contador de FPS/ms, silenciar áudio AAudio instantâneo, controles touch, auto-ocultar touch, layout Nintendo, zona morta, inverter Y, vibração e atalhos `Select+Botão`.
   - **Ajustes de próxima sessão + ações rápidas**: Resolução interna, sombras, espaçamento da grama, FOV, HWC, FP16 e VSync com botão **"Salvar e Reiniciar Jogo"**, além de atalhos diretos para **Salvar (F5)**, **Carregar (F9)** e **Console (`~`)**.

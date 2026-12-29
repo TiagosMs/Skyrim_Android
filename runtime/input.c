@@ -297,6 +297,49 @@ static void fill_state(int idx, uint32_t g) {
         /* While In-Game Menu overlay is open, isolate Skyrim from all controller input */
         if (__atomic_load_n(&g_menu_open, __ATOMIC_ACQUIRE)) {
             b = 0; lt = 0; rt = 0; lx = ly = rx = ry = 0;
+        } else {
+            /* Native Dark Souls Lock-On (R3 = 0x0080 to lock/unlock; Right Stick X flick to switch) */
+            extern int lockon_is_enabled(void);
+            extern int lockon_is_locked(void);
+            extern int lockon_toggle_or_acquire(void);
+            extern int lockon_switch_target(int dir);
+            static int s_prev_r3 = 0;
+            static int s_consume_r3 = 0;
+            static int s_flick_armed = 1;
+            static uint32_t s_last_switch_ms = 0;
+
+            int r3 = (b & 0x0080u) != 0;
+            if (lockon_is_enabled()) {
+                if (r3 && !s_prev_r3) {
+                    s_consume_r3 = lockon_toggle_or_acquire();
+                } else if (!r3) {
+                    s_consume_r3 = 0;
+                }
+                if (s_consume_r3) b &= (uint16_t)~0x0080u;
+
+                if (lockon_is_locked()) {
+                    int arx = rx < 0 ? -rx : rx;
+                    if (s_flick_armed && arx > 22000) {
+                        uint32_t now = SDL_GetTicks();
+                        if (now - s_last_switch_ms >= 260u) {
+                            lockon_switch_target(rx > 0 ? 1 : -1);
+                            s_last_switch_ms = now;
+                            s_flick_armed = 0;
+                        }
+                    } else if (arx < 9500) {
+                        s_flick_armed = 1;
+                    }
+                    /* Suppress manual right-stick camera turn while lock-on tracks the target */
+                    rx = 0;
+                    ry = 0;
+                } else {
+                    s_flick_armed = 1;
+                }
+            } else {
+                s_consume_r3 = 0;
+                s_flick_armed = 1;
+            }
+            s_prev_r3 = r3;
         }
 
         /* In-game handheld combos while holding Select/Back (0x0020):
