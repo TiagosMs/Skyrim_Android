@@ -256,4 +256,142 @@ LIFT_FN void f_A4A4E0 LIFT_SIG {
     SPILL_D_NOEDI();
 }
 
+/* MSVC CRT strcmp (0xF5D180) — 2.10B block counts -> ARM64 Bionic NEON strcmp (-1/0/+1) */
+LIFT_FN void f_F5D180 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    int r = strcmp((const char *)(mem_ + M32(esp + 4u)), (const char *)(mem_ + M32(esp + 8u)));
+    eax = (r < 0) ? 0xFFFFFFFFu : (r > 0 ? 1u : 0u);
+    esp += 4u;
+    SPILL_D_NOEDI();
+}
+
+/* Path slash normalizer (0xA42400) — 2.65B block counts (replaces '/' & '\' with '\', records last slash & end) */
+LIFT_FN void f_A42400 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    uint32_t s = M32(esp + 4u), d = M32(esp + 8u), out_last = M32(esp + 12u), out_end = M32(esp + 16u);
+    uint32_t last = s;
+    uint8_t ch = mem_[s];
+    while (ch != 0u) {
+        if (ch == '/' || ch == '\\') {
+            s++;
+            last = s;
+            mem_[d++] = '\\';
+        } else {
+            mem_[d++] = ch;
+            s++;
+        }
+        ch = mem_[s];
+    }
+    mem_[d] = 0u;
+    M32(out_last) = last;
+    M32(out_end) = s;
+    esp += 4u;
+    SPILL_D_NOEDI();
+}
+
+/* 64-bit array linear search (0x8B57F0) — 1.84B block counts (eliminates LOOP_BARRIER & redundant ptr reload) */
+LIFT_FN void f_8B57F0 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    uint32_t arr = M32(esp + 4u), idx = M32(esp + 8u), key_ptr = M32(esp + 12u);
+    uint32_t count = M32(arr + 8u);
+    uint32_t res = 0xFFFFFFFFu;
+    if (idx < count) {
+        uint64_t key = M64(key_ptr);
+        const uint8_t *base = mem_ + M32(arr);
+        for (uint32_t i = idx; i < count; i++) {
+            uint64_t v;
+            memcpy(&v, base + (size_t)i * 8u, 8u);
+            if (v == key) { res = i; break; }
+        }
+    }
+    eax = res;
+    esp += 4u;
+    SPILL_D_NOEDI();
+}
+
+/* BSFixedString atomic helpers (0xA50A30 / 0xA51C20 / 0xA511B0 / 0xA50D50) — eliminates ~5.9B counts & 1.76B ICX thunks */
+LIFT_FN void f_A51C20_guest LIFT_SIG;
+LIFT_FN void f_A511B0_guest LIFT_SIG;
+
+static inline void bsfixed_addref(uint8_t *mem_, uint32_t entry) {
+    uint32_t *rp = (uint32_t *)(mem_ + (uint32_t)(entry + 4u));
+    uint32_t cur = __atomic_load_n(rp, __ATOMIC_RELAXED);
+    while ((cur & 0x7FFFu) < 0x7FFFu) {
+        if (__builtin_expect(__atomic_compare_exchange_n(rp, &cur, cur + 1u, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1))
+            break;
+    }
+}
+
+/* Returns 1 if handled cleanly on fast path (slot zeroed), 0 if slow unlink/init guest path required. */
+static inline int bsfixed_release_fast(uint8_t *mem_, uint32_t slot) {
+    uint32_t s = *(u32u *)(mem_ + slot);
+    if (!s) {
+        *(u32u *)(mem_ + slot) = 0u;
+        return 1;
+    }
+    if (__builtin_expect((mem_[0x1B8AF9Cu] & 1u) == 0u, 0))
+        return 0;
+    if (__builtin_expect(mem_[0x1B8AF98u] == 0u, 0)) {
+        *(u32u *)(mem_ + slot) = 0u;
+        return 1;
+    }
+    uint32_t *rp = (uint32_t *)(mem_ + (uint32_t)(s - 8u));
+    uint32_t cur = __atomic_load_n(rp, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t rc = cur & 0x7FFFu;
+        if (rc == 1u)
+            return 0; /* Last reference: take bucket spinlock & unlink in guest code */
+        if (rc >= 0x7FFFu) {
+            *(u32u *)(mem_ + slot) = 0u;
+            return 1;
+        }
+        if (__builtin_expect(__atomic_compare_exchange_n(rp, &cur, cur - 1u, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1)) {
+            *(u32u *)(mem_ + slot) = 0u;
+            return 1;
+        }
+    }
+}
+
+/* BSFixedString::Entry::AddRef (0xA50A30) — 1.76B block counts */
+LIFT_FN void f_A50A30 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    bsfixed_addref(mem_, M32(esp + 4u));
+    esp += 4u;
+    SPILL_D_NOEDI();
+}
+
+/* BSFixedString::Release (0xA51C20) — 1.93B block counts */
+LIFT_FN void f_A51C20 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    if (__builtin_expect(bsfixed_release_fast(mem_, M32(esp + 4u)), 1)) {
+        esp += 4u;
+        SPILL_D_NOEDI();
+        return;
+    }
+    f_A51C20_guest(LIFT_ARG);
+}
+
+/* BSFixedString::~BSFixedString (0xA511B0) — 1.19B block counts (thiscall, 0 stack args) */
+LIFT_FN void f_A511B0 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    if (__builtin_expect(bsfixed_release_fast(mem_, ecx), 1)) {
+        esp += 4u;
+        SPILL_D_NOEDI();
+        return;
+    }
+    f_A511B0_guest(LIFT_ARG);
+}
+
+/* BSFixedString::BSFixedString(const BSFixedString &) (0xA50D50) — 1.05B block counts (thiscall, 1 arg) */
+LIFT_FN void f_A50D50 LIFT_SIG {
+    LIFT_PROLOGUE_NOEDI();
+    uint32_t dst = ecx;
+    uint32_t s = M32(M32(esp + 4u));
+    if (s != 0u) bsfixed_addref(mem_, (uint32_t)(s - 12u));
+    M32(dst) = s;
+    eax = dst;
+    esp += 8u;
+    SPILL_D_NOEDI();
+}
+
 #endif

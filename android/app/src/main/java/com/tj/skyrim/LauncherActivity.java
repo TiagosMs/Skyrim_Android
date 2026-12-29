@@ -527,8 +527,8 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         String[][] pDefs = {
                 {"Bateria 30", "540p · 30 FPS", "Menor calor e máxima autonomia"},
                 {"Equilibrado 30", "720p · 30 FPS", "Recomendado · HWC + FP16 · 30 cravados"},
-                {"Qualidade 30", "720p · 30 FPS", "Sombras e distância elevados (Adreno)"},
-                {"Fluido 40", "540p · 40 FPS", "Divisor 3:1 (120 Hz) · Turnip e Adreno"}
+                {"Qualidade 30", "720p SGSR · 30 FPS", "SGSR v1 1080p + sombras e distância altos"},
+                {"60 FPS Turbo", "540p SGSR · 60 FPS", "SGSR v1 + sombras 512 + grama 85 (Adreno)"}
         };
         for (int i = 0; i < 4; i++) {
             final int idx = i;
@@ -1062,10 +1062,10 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
         int hTarget = (idx == 0 || idx == 3) ? 540 : 720;
         int resIdx = findModeForHeight(curModes, hTarget);
         setStepper("res", resIdx);
-        setStepper("fps_limit", idx == 3 ? 3 : 2); // 40 FPS (3:1 @ 120 Hz) vs 30 FPS (4:1)
+        setStepper("fps_limit", idx == 3 ? 6 : 2); // 60 FPS (2:1 @ 120 Hz) vs 30 FPS (4:1)
         setSwitch("vsync", false);
-        setSwitch("adv_hwc", true);
-        setSwitch("adv_sgsr", false);
+        setSwitch("adv_hwc", idx <= 1);
+        setSwitch("adv_sgsr", idx >= 2); // Qualcomm SGSR v1 for Qualidade 30 & 60 FPS Turbo
         setSwitch("adv_r11g11b10f", false);
         setSwitch("adv_fp16", true);
         setSwitch("gpu_turbo", true);
@@ -1075,26 +1075,30 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             setStepper("preset", 0);
             setStepper("texq", 1); setStepper("shadow", 1); setStepper("aniso", 0);
             setStepper("aa", 0); setStepper("decals", 0); setStepper("blur", 0); setStepper("fade", 0);
+            setSwitch("fxaa", false);
             if (grassSlider != null) grassSlider.setValue(75);
             prefs.edit().putInt("ini_grass", 75).apply();
         } else if (idx == 1) { // Equilibrado 30 (default Adreno 650 sweet spot)
             setStepper("preset", 1);
             setStepper("texq", 1); setStepper("shadow", 2); setStepper("aniso", 2);
             setStepper("aa", 0); setStepper("decals", 1); setStepper("blur", 1); setStepper("fade", 1);
+            setSwitch("fxaa", false);
             if (grassSlider != null) grassSlider.setValue(65);
             prefs.edit().putInt("ini_grass", 65).apply();
-        } else if (idx == 2) { // Qualidade 30
+        } else if (idx == 2) { // Qualidade 30 (720p + SGSR v1 -> 1080p)
             setStepper("preset", 2);
             setStepper("texq", 2); setStepper("shadow", 3); setStepper("aniso", 3);
             setStepper("aa", 0); setStepper("decals", 2); setStepper("blur", 1); setStepper("fade", 2);
+            setSwitch("fxaa", true);
             if (grassSlider != null) grassSlider.setValue(50);
             prefs.edit().putInt("ini_grass", 50).apply();
-        } else { // 60 FPS Experimental
+        } else { // 60 FPS Turbo (540p + SGSR v1 -> 1080p, Adreno 650 max framerate)
             setStepper("preset", 0);
-            setStepper("texq", 1); setStepper("shadow", 1); setStepper("aniso", 0);
+            setStepper("texq", 1); setStepper("shadow", 1); setStepper("aniso", 1);
             setStepper("aa", 0); setStepper("decals", 0); setStepper("blur", 0); setStepper("fade", 0);
-            if (grassSlider != null) grassSlider.setValue(80);
-            prefs.edit().putInt("ini_grass", 80).apply();
+            setSwitch("fxaa", false);
+            if (grassSlider != null) grassSlider.setValue(85);
+            prefs.edit().putInt("ini_grass", 85).apply();
         }
         prefs.edit().putInt("profile_card", idx).putInt("appliedPreset", -1).apply();
         saveChoices();
@@ -2604,13 +2608,15 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
             }
         }
         if (chk("perf_60fps", true)) {
+            int fpsTarget = FPS_LIMIT_V[Math.min(sel("fps_limit"), FPS_LIMIT_V.length - 1)];
+            boolean highFps = (fpsTarget == 0 || fpsTarget >= 55);
             put(ini, "Water", "bReflectLODObjects", "0");
             put(ini, "Water", "bReflectLODLand", "0");
             put(ini, "Water", "bReflectLODTrees", "0");
-            put(ini, "Water", "bReflectSky", "1");
+            put(ini, "Water", "bReflectSky", highFps ? "0" : "1");
             put(ini, "Water", "iWaterReflectWidth", "256");
             put(ini, "Water", "iWaterReflectHeight", "256");
-            put(ini, "Particles", "iMaxDesired", "250");
+            put(ini, "Particles", "iMaxDesired", highFps ? "150" : "250");
         }
         int dec = DECALS_V[sel("decals")];
         put(ini, "Decals", "bDecals", dec > 0 ? "1" : "0");

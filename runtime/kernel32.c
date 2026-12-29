@@ -840,23 +840,31 @@ static pthread_rwlock_t g_vfs_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 
 static uint64_t vfs_hash_ci(const char *s, char *norm_out, size_t norm_sz, size_t *out_len) {
     uint64_t h = 14695981039346656037ull;
-    size_t n = 0;
+    uint64_t h_trimmed = h;
+    size_t n = 0, n_trimmed = 0;
+    unsigned char prev = 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         unsigned char c = *p;
         if (c == '\\') c = '/';
-        else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-        if (c == '/' && n > 0 && norm_out && norm_out[n - 1] == '/') continue;
-        if (norm_out && n + 1 < norm_sz) norm_out[n] = (char)c;
+        else if ((unsigned)(c - 'A') <= 25u) c = (unsigned char)(c + 32);
+        if (c == '/' && n > 0 && prev == '/') continue;
+        prev = c;
+        if (norm_out) {
+            if (n + 1 >= norm_sz) break;
+            norm_out[n] = (char)c;
+        }
         n++;
         h ^= c;
         h *= 1099511628211ull;
+        if (c != '/') {
+            n_trimmed = n;
+            h_trimmed = h;
+        }
     }
-    while (n > 0 && norm_out && norm_out[n - 1] == '/') n--;
     if (norm_out) {
-        if (n >= norm_sz) n = norm_sz - 1;
+        n = n_trimmed;
+        h = h_trimmed;
         norm_out[n] = 0;
-        h = 14695981039346656037ull;
-        for (size_t i = 0; i < n; i++) { h ^= (unsigned char)norm_out[i]; h *= 1099511628211ull; }
     }
     if (out_len) *out_len = n;
     return h ? h : 1;

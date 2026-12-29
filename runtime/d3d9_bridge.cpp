@@ -12,6 +12,7 @@
 #include <vector>
 void shadow_flush(void *obj);
 void shadow_forget(void *obj);
+void buf_meta_forget(uint32_t id);
 #include "d3d9_bridge.h"
 void bc_forget(void *obj);
 bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWORD flags, uint32_t out,
@@ -68,6 +69,7 @@ uint32_t com_wrap(void *host, int iface) {
     if (it != g_host_to_guest.end()) {
         if ((int)M32(it->second + 8) == iface) return it->second;
         uint32_t old_id = M32(it->second + 4);
+        buf_meta_forget(old_id);
         obj_set_locked(old_id, nullptr);
         g_free_ids.push_back(old_id);
         M32(it->second) = 0xDEAD0000u;
@@ -93,6 +95,7 @@ static void com_forget(uint32_t g) {
     g_d3d9_sc.invalidate();
     uint32_t id = M32(g + 4);
     void *h = com_host(g);
+    buf_meta_forget(id);
     shadow_forget(h);
     bc_forget(h);
     g_host_to_guest.erase(h);
@@ -946,25 +949,149 @@ void B_IDirect3DVolume9_UnlockBox(CPU *c) {
     RET(v->UnlockBox(), 1);
 }
 
+/* Lock-free O(1) per-VB/IB metadata table indexed by guest COM handle ID:
+ * - Caches immutable buffer size (eliminates virtual b->GetDesc() + DXVK LockDevice on every Lock).
+ * - Holds the persistent guest mirror pointer and a 1-slot inline fast-lock record so 99.9% of
+ *   VB/IB Lock+Unlock pairs avoid g_shadow_lock, std::unordered_map lookup, and g_fast_shadows scan. */
+struct BufMeta {
+    std::atomic<uint32_t> total_size{0};
+    std::atomic<uint32_t> guest_mirror{0};
+    std::atomic<uint32_t> fast_locked{0}; /* 0=free, 1=writing, 2=published */
+    std::atomic<uint32_t> slow_locks{0};
+    uint32_t fast_guest = 0;
+    void    *fast_host  = nullptr;
+    uint32_t fast_size  = 0;
+    DWORD    fast_flags = 0;
+    pthread_t fast_th{};
+};
+std::atomic<BufMeta *> g_buf_meta_chunks[COM_OBJ_MAX_CHUNKS];
+std::mutex g_buf_meta_alloc_lock;
+
+static inline BufMeta *buf_meta_get(uint32_t id, bool create) {
+    uint32_t ci = id >> COM_OBJ_CHUNK_BITS;
+    if (__builtin_expect(ci >= COM_OBJ_MAX_CHUNKS, 0)) return nullptr;
+    BufMeta *chunk = g_buf_meta_chunks[ci].load(std::memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) {
+        if (!create) return nullptr;
+        std::lock_guard<std::mutex> l(g_buf_meta_alloc_lock);
+        chunk = g_buf_meta_chunks[ci].load(std::memory_order_relaxed);
+        if (!chunk) {
+            chunk = new BufMeta[COM_OBJ_CHUNK_SIZE]();
+            g_buf_meta_chunks[ci].store(chunk, std::memory_order_release);
+        }
+    }
+    return &chunk[id & (COM_OBJ_CHUNK_SIZE - 1)];
+}
+
+void buf_meta_forget(uint32_t id) {
+    BufMeta *m = buf_meta_get(id, false);
+    if (!m) return;
+    uint32_t gm = m->guest_mirror.exchange(0u, std::memory_order_acq_rel);
+    if (gm) gfree(gm);
+    m->total_size.store(0u, std::memory_order_relaxed);
+    m->fast_locked.store(0u, std::memory_order_relaxed);
+    m->slow_locks.store(0u, std::memory_order_relaxed);
+}
+
+void d3d9_register_buf_size(uint32_t g, uint32_t size) {
+    if (!g || !size) return;
+    if (BufMeta *m = buf_meta_get(M32(g + 4), true))
+        m->total_size.store(size, std::memory_order_release);
+}
+
 template <class B, class D>
 static void buffer_lock(CPU *c) {
-    auto *b = (B *)com_host(ARG(0));
+    uint32_t g = ARG(0);
+    auto *b = (B *)com_host(g);
+    uint32_t id = M32(g + 4);
     uint32_t off = ARG(1), size = ARG(2), flags = ARG(4);
-    D desc;
-    b->GetDesc(&desc);
-    if (off > desc.Size) off = desc.Size;
-    if (size == 0 || (uint64_t)off + size > desc.Size) size = desc.Size - off;
+    BufMeta *m = buf_meta_get(id, true);
+    uint32_t total = m ? m->total_size.load(std::memory_order_acquire) : 0u;
+    if (__builtin_expect(total == 0u, 0)) {
+        D desc;
+        b->GetDesc(&desc);
+        total = desc.Size;
+        if (m) m->total_size.store(total, std::memory_order_release);
+    }
+    if (off > total) off = total;
+    if (size == 0 || (uint64_t)off + size > total) size = total - off;
     void *p = nullptr;
     HRESULT hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr) || !p) { M32(ARG(3)) = 0; RET(hr, 5); }
-    M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
+
+    if (__builtin_expect(m != nullptr, 1)) {
+        uint32_t mirror = m->guest_mirror.load(std::memory_order_acquire);
+        if (__builtin_expect(mirror == 0u, 0)) {
+            std::lock_guard<std::mutex> l(g_shadow_lock);
+            mirror = m->guest_mirror.load(std::memory_order_relaxed);
+            if (mirror == 0u) {
+                mirror = gmalloc(total + 16);
+                if (!mirror) rt_fatal("out of guest memory for a %u byte buffer", total);
+                /* Skip multi-MB zero-fill when full buffer is being discarded and overwritten. */
+                if (!((flags & D3DLOCK_DISCARD) && off == 0 && size == total))
+                    memset(MEM + mirror, 0, total);
+                if (!(flags & D3DLOCK_DISCARD)) memcpy(MEM + mirror + off, p, size);
+                m->guest_mirror.store(mirror, std::memory_order_release);
+            }
+        }
+        uint32_t gp = mirror + off;
+        uint32_t exp = 0u;
+        if (__builtin_expect(m->slow_locks.load(std::memory_order_acquire) == 0u &&
+                             m->fast_locked.compare_exchange_strong(exp, 1u, std::memory_order_acquire, std::memory_order_relaxed), 1)) {
+            m->fast_guest = gp;
+            m->fast_host  = p;
+            m->fast_size  = size;
+            m->fast_flags = flags;
+            m->fast_th    = pthread_self();
+            m->fast_locked.store(2u, std::memory_order_release);
+        } else {
+            m->slow_locks.fetch_add(1u, std::memory_order_acq_rel);
+            std::lock_guard<std::mutex> l(g_shadow_lock);
+            shadow_push_locked(b, 0, Shadow{gp, p, size, flags, true, pthread_self()});
+        }
+        M32(ARG(3)) = gp;
+        RET(hr, 5);
+    }
+
+    M32(ARG(3)) = buffer_shadow(b, total, off, p, size, flags);
     RET(hr, 5);
 }
 
 template <class B>
 static void buffer_unlock(CPU *c) {
-    auto *b = (B *)com_host(ARG(0));
-    shadow_end(b, 0);
+    uint32_t g = ARG(0);
+    auto *b = (B *)com_host(g);
+    BufMeta *m = buf_meta_get(M32(g + 4), false);
+    if (__builtin_expect(m != nullptr &&
+                         m->slow_locks.load(std::memory_order_acquire) == 0u &&
+                         m->fast_locked.load(std::memory_order_acquire) == 2u &&
+                         pthread_equal(m->fast_th, pthread_self()), 1)) {
+        void    *host  = m->fast_host;
+        uint32_t guest = m->fast_guest;
+        uint32_t sz    = m->fast_size;
+        DWORD    fl    = m->fast_flags;
+        m->fast_locked.store(0u, std::memory_order_release);
+        if (!(fl & D3DLOCK_READONLY)) memcpy(host, MEM + guest, sz);
+        RET(b->Unlock(), 1);
+    }
+    if (m && m->slow_locks.load(std::memory_order_acquire) > 0u) {
+        if (shadow_end(b, 0)) m->slow_locks.fetch_sub(1u, std::memory_order_acq_rel);
+    } else if (m) {
+        uint32_t exp = 2u;
+        if (m->fast_locked.compare_exchange_strong(exp, 3u, std::memory_order_acquire, std::memory_order_relaxed)) {
+            /* Cross-thread Unlock fallback (serialized via draining state 3) */
+            void    *host  = m->fast_host;
+            uint32_t guest = m->fast_guest;
+            uint32_t sz    = m->fast_size;
+            DWORD    fl    = m->fast_flags;
+            m->fast_locked.store(0u, std::memory_order_release);
+            if (!(fl & D3DLOCK_READONLY)) memcpy(host, MEM + guest, sz);
+        } else {
+            shadow_end(b, 0);
+        }
+    } else {
+        shadow_end(b, 0);
+    }
     RET(b->Unlock(), 1);
 }
 

@@ -875,6 +875,20 @@ namespace dxvk {
     for (uint32_t i = 1; i < m_backBuffers.size(); i++)
       m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
 
+    /* Adreno TBDR optimization: under D3DSWAPEFFECT_DISCARD the next frame's
+     * backbuffer contents are undefined, so discard it to allow LOAD_OP_DONT_CARE
+     * + VK_IMAGE_LAYOUT_UNDEFINED instead of loading 3.6 MB from LPDDR5 into GMEM. */
+    if (m_presentParams.SwapEffect == D3DSWAPEFFECT_DISCARD && !m_backBuffers.empty()) {
+      auto nextBackView = m_backBuffers[0]->GetImageView(false);
+      if (nextBackView != nullptr) {
+        m_parent->EmitCs([
+          cView = std::move(nextBackView)
+        ] (DxvkContext* ctx) {
+          ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
+        });
+      }
+    }
+
     m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
   }
 

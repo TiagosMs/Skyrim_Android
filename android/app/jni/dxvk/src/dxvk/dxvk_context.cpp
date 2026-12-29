@@ -1930,11 +1930,15 @@ namespace dxvk {
     colorOp.loadLayout    = imageView->imageInfo().layout;
     colorOp.storeLayout   = imageView->imageInfo().layout;
     
+    const bool hasStencilAspect = (imageView->info().aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+
     DxvkDepthAttachmentOps depthOp;
     depthOp.loadOpD       = VK_ATTACHMENT_LOAD_OP_LOAD;
-    depthOp.loadOpS       = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depthOp.loadOpS       = hasStencilAspect ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depthOp.loadLayout    = imageView->imageInfo().layout;
     depthOp.storeLayout   = imageView->imageInfo().layout;
+    depthOp.storeOpD      = VK_ATTACHMENT_STORE_OP_STORE;
+    depthOp.storeOpS      = hasStencilAspect ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     
     if (clearAspects & VK_IMAGE_ASPECT_COLOR_BIT)
       colorOp.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -1948,7 +1952,7 @@ namespace dxvk {
     
     if (clearAspects & VK_IMAGE_ASPECT_STENCIL_BIT)
       depthOp.loadOpS = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    else if (discardAspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+    else if ((discardAspects & VK_IMAGE_ASPECT_STENCIL_BIT) || !hasStencilAspect)
       depthOp.loadOpS = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
     if (attachmentIndex >= 0 && !m_state.om.framebuffer->isWritable(attachmentIndex, clearAspects | discardAspects)) {
@@ -2043,6 +2047,10 @@ namespace dxvk {
       }
 
       if ((clearAspects | discardAspects) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        if (!hasStencilAspect) {
+          m_state.om.renderPassOps.depthOps.loadOpS  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+          m_state.om.renderPassOps.depthOps.storeOpS = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
         if (m_state.om.renderPassOps.depthOps.loadOpD != VK_ATTACHMENT_LOAD_OP_LOAD
          && m_state.om.renderPassOps.depthOps.loadOpS != VK_ATTACHMENT_LOAD_OP_LOAD)
           m_state.om.renderPassOps.depthOps.loadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3136,10 +3144,13 @@ namespace dxvk {
         attachments.depth.view   = imageView;
         attachments.depth.layout = imageView->pickLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
+        const bool hasStencil = (imageView->info().aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
         ops.depthOps.loadOpD     = VK_ATTACHMENT_LOAD_OP_LOAD;
-        ops.depthOps.loadOpS     = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ops.depthOps.loadOpS     = hasStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         ops.depthOps.loadLayout  = imageView->imageInfo().layout;
         ops.depthOps.storeLayout = imageView->imageInfo().layout;
+        ops.depthOps.storeOpD    = VK_ATTACHMENT_STORE_OP_STORE;
+        ops.depthOps.storeOpS    = hasStencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
       }
 
       ops.barrier.srcStages = clearStages;
@@ -4048,9 +4059,15 @@ namespace dxvk {
     VkAccessFlags access = 0;
 
     if (renderTargets.depth.view != nullptr) {
+      const VkImageAspectFlags viewAspect = renderTargets.depth.view->info().aspect;
+      const bool hasDepth   = (viewAspect & VK_IMAGE_ASPECT_DEPTH_BIT)   != 0;
+      const bool hasStencil = (viewAspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
       renderPassOps.depthOps = DxvkDepthAttachmentOps {
-        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD,
-        renderTargets.depth.layout, renderTargets.depth.layout };
+        hasDepth   ? VK_ATTACHMENT_LOAD_OP_LOAD   : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        hasStencil ? VK_ATTACHMENT_LOAD_OP_LOAD   : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        renderTargets.depth.layout, renderTargets.depth.layout,
+        hasDepth   ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        hasStencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE };
 
       access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
 

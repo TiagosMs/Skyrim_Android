@@ -156,11 +156,12 @@ HOST_OVERRIDES_SKYRIM = {
         # Statically-linked zlib 1.2.3 (BSA & savegame inflate/deflate) -> native ARM64 libz
         0x91A580, 0x91A5E0, 0x91A6B0, 0x91A7C0, 0x91BDC0,
         0x91BE90, 0x91C670, 0x91D5F0, 0x91D810,
-        # Statically-linked MSVC CRT memset / memcpy / memmove / safe string & TLS PTD -> native ARM64
+        # Statically-linked MSVC CRT memset / memcpy / memmove / safe string / strcmp / TLS PTD -> native ARM64
         0xF52240, 0xF52E30, 0xF537F0,
-        0xF5372D, 0xF52394, 0xF52317, 0xF52591, 0xF5D79F, 0xF5D818,
-        # Profiled 3D gameplay hotspots -> ARMv8 CRC32B, FMA dot product, BSCRC string hashes
+        0xF5372D, 0xF52394, 0xF52317, 0xF52591, 0xF5D180, 0xF5D79F, 0xF5D818,
+        # Profiled 3D gameplay hotspots -> ARMv8 CRC32B, FMA dot, BSCRC hashes, BSFixedString atomics, path/array scan
         0xD6AD70, 0x472550, 0xA50620, 0xA4A4E0,
+        0xA42400, 0x8B57F0, 0xA50A30, 0xA51C20, 0xA511B0, 0xA50D50,
     },
 } if pe.FILE_HEADER.TimeDateStamp == 0x51437CE5 else {}
 # LIFT_GAME=marvel|skyrim selects the overrides (runtime built with -DGAME_MARVEL / -DGAME_SKYRIM).

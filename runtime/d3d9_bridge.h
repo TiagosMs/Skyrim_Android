@@ -33,6 +33,7 @@ void com_QueryInterface(CPU *c);
 void com_AddRef(CPU *c);
 void com_Release(CPU *c);
 uint32_t d3d9_wrap(void *host, int iface);
+void d3d9_register_buf_size(uint32_t g, uint32_t size);
 int d3d9_iface_from_iid(const GUID &iid);
 
 template <class T, class R, class... P, class... A>

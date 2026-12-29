@@ -235,11 +235,34 @@ static int wma_append_frames(Voice *v, float **ppcm, uint32_t *pcap, uint32_t *p
         if (fmt == AV_SAMPLE_FMT_FLTP) {
             if (ch == 1) {
                 const float *s0 = (const float *)v->wma_frame->extended_data[0];
-                for (int i = 0; i < nf; i++) dst[i] = isfinite(s0[i]) ? s0[i] : 0.0f;
+                int i = 0;
+#if defined(__aarch64__)
+                const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+                for (; i + 4 <= nf; i += 4) {
+                    float32x4_t v0 = vld1q_f32(s0 + i);
+                    uint32x4_t b0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask);
+                    vst1q_f32(dst + i, vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(v0), b0)));
+                }
+#endif
+                for (; i < nf; i++) dst[i] = isfinite(s0[i]) ? s0[i] : 0.0f;
             } else if (ch == 2 && fch >= 2) {
                 const float *s0 = (const float *)v->wma_frame->extended_data[0];
                 const float *s1 = (const float *)v->wma_frame->extended_data[1];
-                for (int i = 0; i < nf; i++) {
+                int i = 0;
+#if defined(__aarch64__)
+                const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+                for (; i + 4 <= nf; i += 4) {
+                    float32x4_t v0 = vld1q_f32(s0 + i);
+                    float32x4_t v1 = vld1q_f32(s1 + i);
+                    uint32x4_t b0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask);
+                    uint32x4_t b1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask);
+                    float32x4x2_t pair;
+                    pair.val[0] = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(v0), b0));
+                    pair.val[1] = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(v1), b1));
+                    vst2q_f32(dst + 2 * i, pair);
+                }
+#endif
+                for (; i < nf; i++) {
                     dst[2 * i] = isfinite(s0[i]) ? s0[i] : 0.0f;
                     dst[2 * i + 1] = isfinite(s1[i]) ? s1[i] : 0.0f;
                 }

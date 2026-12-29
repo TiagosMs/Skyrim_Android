@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.27%20ULTRA-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Version](https://img.shields.io/badge/Vers%C3%A3o-0.28%20TBDR%20%2B%20ULTRA-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
 [![Arch](https://img.shields.io/badge/ARM64-ARMv8.2--A%20NEON-2e7d32?style=for-the-badge)]()
 [![Graphics](https://img.shields.io/badge/Vulkan%201.1-DXVK%20%2B%20SGSR%20v1-1565c0?style=for-the-badge)]()
 [![Build](https://img.shields.io/badge/Toolchain-Clang%2021%20ThinLTO%20%2B%20PGO-6a1b9a?style=for-the-badge)]()
@@ -28,9 +28,9 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 
 ---
 
-## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.27 ULTRA`)
+## Tudo que Otimizamos e Adicionamos neste Fork (`v0.1` → `v0.28`)
 
-### 1. Recompilador Estático, SSA XMM/x87, ABI ARM64 & Compilação (`v0.23` – `v0.27 ULTRA`)
+### 1. Recompilador Estático, SSA XMM/x87, ABI ARM64 & Compilação (`v0.23` – `v0.28`)
 - **Promoção SSA de XMM (NEON) e x87 (`tools/lift.py`)**:
   - **2.870 funções SSE/XMM** em `TESV.exe` promovidas para registradores locais NEON (`xmm0..xmm7` em `q0..q7`), eliminando acessos em memória a `c->xmm[]` dentro de loops de skinning/física/culling.
   - **12.176 funções / 225.781 operações x87** em `TESV.exe` (+100.369 em `d3dx9_42.dll`) promovidas via análise balanceada por bloco básico para variáveis locais `double xst_0..xst_7` (`d0..d7` / `s0..s7`), eliminando acessos a `c->top` e `c->st[]`.
@@ -42,14 +42,18 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 - **Win32 APIs Inline (`call` + `jmp [iat]`) & CriticalSection Futex Direto (`kernel32.c`, `lift.py`)**:
   - Eliminação de dead-flags e inlining direto tanto em chamadas `call` quanto em tail-thunks `jmp [iat]` (eliminando ~2,88B chamadas em `shim_InterlockedCompareExchange`) para `Interlocked*`, `TlsGetValue`, `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `GetTickCount`, `QueryPerformanceCounter`, `RDTSC` (`cntvct_el0`) e `Enter/Leave/TryEnterCriticalSection`.
   - `CRITICAL_SECTION` reescrita sobre **futex Linux 3-estados direto** na memória guest (292 `EnterCS` + 380 `LeaveCS` inline em 1 `casa`/`swpl` LSE sem contenção), eliminando 100% do overhead de `cs_get()` (716M) e `pthread_mutex_t`.
-- **HLE Nativo ARMv8.2-A (`runtime/skyrim_hle_lifted.c`)**:
-  - Top hotspots reais do PGO convertidos para C/ARM64 nativo com zero spills: `strcat_s` (`0xF5372D`, 4,44B), `strcpy_s` (`0xF52394`, 3,84B), `_stricmp` (`0xF52591`, 3,70B), `BSCRC16` (`0xA50620`, 2,81B), `BSCRC32_mapped` (`0xA4A4E0`, 2,66B), `memcpy_s` (`0xF52317`, 1,17B) e `_getptd`/`_getptd_noexit` (`0xF5D79F`/`0xF5D818`, eliminando ~3,0B transições TLS/IC).
-  - `BSCRC32` (`0xD6AD70`) substituído pela instrução de hardware **`CRC32B`** (1 ciclo), `NiPoint3::Dot` (`0x472550`) com **FMA ARM64**, `memset`/`memcpy`/`memmove` via **libc NEON** e `zlib 1.2.3` via **`libz` nativa**.
+- **HLE Nativo ARMv8.2-A (`runtime/skyrim_hle_lifted.c`, `kernel32.c`, `xaudio2.c`)**:
+  - Top hotspots reais do PGO convertidos para C/ARM64 nativo com zero spills: `strcat_s` (`0xF5372D`, 4,44B), `strcpy_s` (`0xF52394`, 3,84B), `_stricmp` (`0xF52591`, 3,70B), `BSCRC16` (`0xA50620`, 2,81B), `BSCRC32_mapped` (`0xA4A4E0`, 2,66B), normalizador de caminhos (`0xA42400`, 2,65B), `strcmp` NEON (`0xF5D180`, 2,10B), `BSFixedString` atômico com `casal` LSE (`0xA51C20`/`0xA50A30`/`0xA511B0`/`0xA50D50`, ~5,9B + elimina 1,76B thunks `InterlockedCompareExchange`), busca em array 64-bit (`0x8B57F0`, 1,84B), `memcpy_s` (`0xF52317`, 1,17B) e `_getptd`/`_getptd_noexit` (`0xF5D79F`/`0xF5D818`, ~3,0B).
+  - `BSCRC32` (`0xD6AD70`) via instrução **`CRC32B`**, `NiPoint3::Dot` (`0x472550`) com **FMA ARM64**, `memset`/`memcpy`/`memmove` via **libc NEON**, `zlib 1.2.3` via **`libz` nativa**, `vfs_hash_ci` em passagem única (1,29B) e `wma_append_frames` vetorizado em NEON `vst2q_f32` (1,64B).
 - **ThinLTO + PGO Real On-Device + ExtTSP + `--symbol-ordering-file` (`tools/gen_symbol_order.py`)**:
   - Compilação direcionada para **ARMv8.2-A** (`-march=armv8.2-a+crc+lse+rcpc+dotprod+fp16 -mtune=cortex-a77`), `-fno-plt`, `-fvisibility=hidden`, `--gc-sections`, `--icf=safe`, `--pack-dyn-relocs=android+relr` e `-Oz` nos módulos frios (`d3dx9`, `bink`, `x3da`).
   - Pipeline completo de **PGO real no dispositivo** (`-PlbPgoGen=ON` → captura em Whiterun 3D com **101.495 funções** e **323,6 bilhões** de execuções) + **ordenação de símbolos LLD** (`main_order.txt` 34.683 + `dxvk_order.txt` 1.380), empacotando o núcleo quente contiguamente no início de `.text` para maximizar hits em L1i (64 KB) e iTLB no Cortex-A77.
 
-### 2. Pipeline Gráfico, DXVK-Async & Qualcomm SGSR v1 (`v0.21` – `v0.27 ULTRA`)
+### 2. Pipeline Gráfico, Adreno TBDR, DXVK-Async & Qualcomm SGSR v1 (`v0.21` – `v0.28`)
+- **Otimização TBDR Adreno 650 no DXVK (`dxvk_renderpass.*`, `dxvk_context.cpp`, `d3d9_swapchain.cpp`, `d3d9_device.h`)**:
+  - `VK_ATTACHMENT_STORE_OP_DONT_CARE` automático em render passes com depth/stencil read-only (evita gravar tiles de 3,6 MB de volta na LPDDR5).
+  - Correção de aspect stencil em formatos depth-only (`D24X8` sobre `D24_UNORM_S8_UINT`), liberando **Hardware Fast Clear + LRZ** (`VK_IMAGE_LAYOUT_UNDEFINED`) em passes de sombra e profundidade.
+  - Descarte explícito do backbuffer sob `D3DSWAPEFFECT_DISCARD` após `Present()` (`LOAD_OP_DONT_CARE` no próximo quadro) e batching KGSL (`MinFlushIntervalUs=3500`, `MaxPendingSubmits=3`).
 - **`RecursiveSpinlock` Inline via `tpidr_el0` (`sync_recursive.h`)**: no ARM64, o lock recursivo do `D3D9DeviceEx::LockDevice()` lê `mrs tpidr_el0` (1 ciclo) + `casa` LSE inline em 4 instruções, eliminando ~1,96B chamadas a `this_thread::get_id()` / `RecursiveSpinlock::lock/unlock`.
 - **DXVK-Async & Bootstrap de Cache Pré-Aquecido (`DriverManager.java`)**: compilação assíncrona sob demanda nos 3 compiler threads (núcleos Little), `vkCreateGraphicsPipelines()` **lock-free**, gravação periódica do `VkPipelineCache` (20s + `onPause`) e suporte a bootstrap automático de `assets/skyrim.dxvk-cache` no primeiro boot.
 - **Metrônomo Pré-Present (Frame Pacing 30/40/60 FPS)**: limitador (`FpsLimiter::delay`) executado **antes** de `vkQueuePresentKHR` com compensação simétrica de desvio, entregando frames em ritmo exato de `33,33 ms` (alinhado 4:1 a telas 120 Hz) enquanto a GPU renderiza em paralelo.
@@ -58,6 +62,7 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 - **D3D9 Bridge Otimizada (`runtime/d3d9_bridge.*`, `runtime/hud_screen.cpp`)**:
   - `com_host()` inline (era o 6º maior hotspot de CPU do processo).
   - **Cache shadow completo de estado D3D9**: `RenderState`, `SamplerState`, `Texture`, `TextureStageState`, `StreamSource`, `StreamSourceFreq`, `Indices`, `VertexDeclaration`, `VertexShader`, `PixelShader`, `Viewport`, `ScissorRect` e constantes VS/PS (`ConstantF`, `ConstantI`, `ConstantB`).
+  - **Fast-Lock O(1) Lock-Free (`BufMeta`):** tamanho de VB/IB em cache no `CreateVertex/IndexBuffer` (elimina `GetDesc()` em todo `Lock()`), slot rápido inline sem mutex `g_shadow_lock`/hash/varredura em 99,9% dos pares `Lock`/`Unlock` e dispensa `memset` em `D3DLOCK_DISCARD` completo.
   - `shadow_end` com high-water mark (`g_fast_shadow_hi`: 1 iteração vs 32, -97% de varreduras em `Unlock`) e `std::unordered_map` no espelhamento de Vertex/Index Buffers.
 - **Precisão FP16 & Correções Visuais**:
   - Shaders DXSO otimizados com FP16 (`relaxed precision`) para maior throughput na Adreno 650.
@@ -94,7 +99,7 @@ Todo o mérito pela arquitetura fundamental — incluindo a recompilação está
 - **Suporte a Cópias Pessoais / DRM-Free**: aceita qualquer cópia 32-bit desempacotada de *Skyrim* (2011 / Legendary Edition) sem trava SHA-1 exclusiva da Steam (além de `TESV_unpacked.exe`), com `applicationId` próprio (`com.tiagosms.skyrim`) para instalação paralela ao app original.
 - **Launcher em 5 Abas (Design Console OLED)**:
   - **Jogar**: card interativo com último save `.ess` detectado, pills de perfil ativo (`SGSR`, `HWC`, `FP16`, driver, FPS) e boot em 1 toque.
-  - **Gráficos**: perfis rápidos 1-clique (*Bateria 30*, *Equilibrado 30*, *Qualidade 30*, *60 FPS Experimental*), resolução, presets INI, editor rápido de FOV e densidade de grama, seletor de driver Vulkan, Qualcomm SGSR v1, HWC, FP16, limitador e contador de FPS/ms.
+  - **Gráficos**: perfis rápidos 1-clique (*Bateria 30*, *Equilibrado 30*, *Qualidade 30 SGSR*, *60 FPS Turbo*), resolução, presets INI, editor rápido de FOV e densidade de grama, seletor de driver Vulkan, Qualcomm SGSR v1, HWC, FP16, limitador e contador de FPS/ms.
   - **Mods**: instalação, ativação, ordem de carga e auditoria de conflitos.
   - **Controles**: suporte integral a controles físicos (Xbox/HID/portáteis), testador visual de gamepad em tempo real, zona morta, combos com botão `Select` e opção de ocultar overlay touch automaticamente.
   - **Sistema**: gerenciamento de saves e diagnósticos do dispositivo/port.

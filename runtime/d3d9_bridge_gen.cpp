@@ -188,7 +188,9 @@ static void B_IDirect3DDevice9_CreateVertexBuffer(CPU *c) {
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::CreateVertexBuffer", 6);
     IDirect3DVertexBuffer9 *out4 = nullptr;
     auto r = bridge_call(self, &IDirect3DDevice9::CreateVertexBuffer, ARG(1), ARG(2), ARG(3), ARG(4), &out4, nullptr);
-    if (ARG(5)) M32(ARG(5)) = d3d9_wrap(out4, IFACE_IDirect3DVertexBuffer9);
+    uint32_t g = d3d9_wrap(out4, IFACE_IDirect3DVertexBuffer9);
+    if (g) d3d9_register_buf_size(g, ARG(1));
+    if (ARG(5)) M32(ARG(5)) = g;
     RET((uint32_t)r, 7);
 }
 
@@ -197,7 +199,9 @@ static void B_IDirect3DDevice9_CreateIndexBuffer(CPU *c) {
     if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::CreateIndexBuffer", 6);
     IDirect3DIndexBuffer9 *out4 = nullptr;
     auto r = bridge_call(self, &IDirect3DDevice9::CreateIndexBuffer, ARG(1), ARG(2), ARG(3), ARG(4), &out4, nullptr);
-    if (ARG(5)) M32(ARG(5)) = d3d9_wrap(out4, IFACE_IDirect3DIndexBuffer9);
+    uint32_t g = d3d9_wrap(out4, IFACE_IDirect3DIndexBuffer9);
+    if (g) d3d9_register_buf_size(g, ARG(1));
+    if (ARG(5)) M32(ARG(5)) = g;
     RET((uint32_t)r, 7);
 }
 

@@ -92,9 +92,16 @@ namespace dxvk {
     constexpr static uint32_t DefaultFrameLatency = 3;
     constexpr static uint32_t MaxFrameLatency     = 20;
 
+#ifdef __ANDROID__
+    /* Adreno KGSL TBDR: batch mid-frame render passes to cut vkQueueSubmit ioctl & GMEM flush overhead */
+    constexpr static uint32_t MinFlushIntervalUs = 3500;
+    constexpr static uint32_t IncFlushIntervalUs = 1500;
+    constexpr static uint32_t MaxPendingSubmits  = 3;
+#else
     constexpr static uint32_t MinFlushIntervalUs = 750;
     constexpr static uint32_t IncFlushIntervalUs = 250;
-    constexpr static uint32_t MaxPendingSubmits = 6;
+    constexpr static uint32_t MaxPendingSubmits  = 6;
+#endif
 
     constexpr static uint32_t NullStreamIdx = caps::MaxStreams;
 

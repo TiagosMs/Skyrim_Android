@@ -65,6 +65,8 @@ namespace dxvk {
     VkAttachmentLoadOp  loadOpS     = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     VkImageLayout       loadLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageLayout       storeLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentStoreOp storeOpD    = VK_ATTACHMENT_STORE_OP_STORE;
+    VkAttachmentStoreOp storeOpS    = VK_ATTACHMENT_STORE_OP_STORE;
   };
   
   

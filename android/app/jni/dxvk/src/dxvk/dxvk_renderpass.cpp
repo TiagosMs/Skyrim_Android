@@ -105,14 +105,31 @@ namespace dxvk {
     }
     
     if (m_format.depth.format != VK_FORMAT_UNDEFINED) {
+      const VkImageAspectFlags fmtAspect = imageFormatInfo(m_format.depth.format)->aspectMask;
+      VkAttachmentStoreOp storeD = ops.depthOps.storeOpD;
+      VkAttachmentStoreOp storeS = (fmtAspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+        ? ops.depthOps.storeOpS : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+      /* Adreno TBDR bandwidth optimization: never flush read-only depth/stencil
+       * tiles back to LPDDR5 RAM at end of render pass. */
+      if (m_format.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+        storeD = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        storeS = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      } else if (m_format.depth.layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) {
+        storeD = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      } else if (m_format.depth.layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) {
+        storeS = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      }
+
       VkAttachmentDescription desc;
       desc.flags          = 0;
       desc.format         = m_format.depth.format;
       desc.samples        = m_format.sampleCount;
       desc.loadOp         = ops.depthOps.loadOpD;
-      desc.storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
-      desc.stencilLoadOp  = ops.depthOps.loadOpS;
-      desc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+      desc.storeOp        = storeD;
+      desc.stencilLoadOp  = (fmtAspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+        ? ops.depthOps.loadOpS : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      desc.stencilStoreOp = storeS;
       desc.initialLayout  = ops.depthOps.loadLayout;
       desc.finalLayout    = ops.depthOps.storeLayout;
       
@@ -153,9 +170,9 @@ namespace dxvk {
       VkImageAspectFlags loadAspects = 0;
 
       if (ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_LOAD)
-        loadAspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+        loadAspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (ops.depthOps.loadOpS == VK_ATTACHMENT_LOAD_OP_LOAD)
-        loadAspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+        loadAspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
       if (loadAspects & imageFormatInfo(m_format.depth.format)->aspectMask)
         renderAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
@@ -242,7 +259,9 @@ namespace dxvk {
       eq &= a.depthOps.loadOpD     == b.depthOps.loadOpD
          && a.depthOps.loadOpS     == b.depthOps.loadOpS
          && a.depthOps.loadLayout  == b.depthOps.loadLayout
-         && a.depthOps.storeLayout == b.depthOps.storeLayout;
+         && a.depthOps.storeLayout == b.depthOps.storeLayout
+         && a.depthOps.storeOpD    == b.depthOps.storeOpD
+         && a.depthOps.storeOpS    == b.depthOps.storeOpS;
     }
     
     for (uint32_t i = 0; i < MaxNumRenderTargets && eq; i++) {
