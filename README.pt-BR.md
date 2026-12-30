@@ -2,9 +2,9 @@
 
 **Idioma / Language:** [English](README.md) · **Português (Brasil)**
 
-# The Elder Scrolls V: Skyrim (2011) para Android — Fork Snapdragon 865
+# Skyrim Apex — The Elder Scrolls V: Skyrim (2011) para Android
 
-[![Versão](https://img.shields.io/badge/Vers%C3%A3o-0.30-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Android)
+[![Versão](https://img.shields.io/badge/Vers%C3%A3o-0.30-c9a45c?style=for-the-badge)](https://github.com/TiagosMs/Skyrim_Apex)
 [![Plataforma](https://img.shields.io/badge/Android%209%2B-ARM64-2e7d32?style=for-the-badge)]()
 [![Foco](https://img.shields.io/badge/Otimizado%20para-Snapdragon%20865%20%2F%20Adreno%20650-1565c0?style=for-the-badge)]()
 [![Recursos](https://img.shields.io/badge/SGSR%20v1%20%7C%20Lock--On%20%7C%20Menu%20In--Game%20%7C%20Mods-6a1b9a?style=for-the-badge)]()
@@ -113,8 +113,8 @@ Da sua instalação de PC de *The Elder Scrolls V: Skyrim* (2011 / Legendary Edi
 
 ### Passo 3 — Baixe este repositório e gere o código traduzido (`gen/`)
 ```sh
-git clone https://github.com/TiagosMs/Skyrim_Android.git
-cd Skyrim_Android
+git clone https://github.com/TiagosMs/Skyrim_Apex.git
+cd Skyrim_Apex
 mkdir -p GAME
 # Copie TESV.exe, d3dx9_42.dll, binkw32.dll e X3DAudio1_7.dll para dentro de GAME/
 LIFT_GAME=skyrim tools/regen_gen.sh GAME

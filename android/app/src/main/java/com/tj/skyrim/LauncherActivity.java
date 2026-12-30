@@ -2499,7 +2499,7 @@ public class LauncherActivity extends Activity implements InputManager.InputDevi
 
     private void checkGithubUpdateAsync() {
         checkUpdateBtn.setEnabled(false);
-        updateStatusText.setText("Consultando GitHub (TiagosMs/Skyrim_Android)...");
+        updateStatusText.setText("Consultando GitHub (TiagosMs/Skyrim_Apex)...");
         updateStatusText.setTextColor(LauncherUi.COL_GOLD_HI);
         updateStatusText.setVisibility(View.VISIBLE);
         new Thread(() -> {

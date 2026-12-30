@@ -22,7 +22,7 @@ import org.json.JSONObject;
  * storage breakdown calculator, and on-demand GitHub release checker. */
 public final class DiagnosticsManager {
     private static final String REPO_LATEST_API =
-            "https://api.github.com/repos/TiagosMs/Skyrim_Android/releases/latest";
+            "https://api.github.com/repos/TiagosMs/Skyrim_Apex/releases/latest";
     private static final Pattern WD_PAT = Pattern.compile("watchdog\\s+(\\d+)s:\\s+frames\\s+(\\d+)");
     private static final Pattern CPU_PAT = Pattern.compile("cpu:\\s+(\\d+)%");
 
@@ -286,7 +286,7 @@ public final class DiagnosticsManager {
         int code = conn.getResponseCode();
         if (code == 404) {
             return new UpdateInfo("", "Nenhuma release publicada ainda",
-                    "https://github.com/TiagosMs/Skyrim_Android", "", false);
+                    "https://github.com/TiagosMs/Skyrim_Apex", "", false);
         }
         if (code != 200) {
             throw new IllegalStateException("HTTP " + code + " ao consultar GitHub.");
@@ -301,7 +301,7 @@ public final class DiagnosticsManager {
         JSONObject o = new JSONObject(sb.toString());
         String tag = o.optString("tag_name", "").trim();
         String name = o.optString("name", tag).trim();
-        String url = o.optString("html_url", "https://github.com/TiagosMs/Skyrim_Android/releases");
+        String url = o.optString("html_url", "https://github.com/TiagosMs/Skyrim_Apex/releases");
         String pub = o.optString("published_at", "");
         if (pub.length() >= 10) pub = pub.substring(0, 10);
         boolean newer = !tag.isEmpty() && !normalizeVer(tag).equals(normalizeVer(currentVersion));
