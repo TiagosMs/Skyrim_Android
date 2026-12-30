@@ -1,5 +1,7 @@
 # Documentação Técnica, Otimizações (`v0.1` → `v0.30`) & Compilação
 
+**Idioma / Language:** [English](TECHNICAL_OPTIMIZATIONS.md) · **Português (Brasil)**
+
 Referência técnica completa para desenvolvedores e usuários avançados com todas as otimizações de recompilação estática, runtime ARM64, DXVK TBDR, recursos nativos, benchmarks medidos no Snapdragon 865 e pipeline de build ThinLTO + PGO.
 
 ---
@@ -54,19 +56,18 @@ Referência técnica completa para desenvolvedores e usuários avançados com to
 - **Lock-On Nativo ARM64 (`runtime/lockon.cpp`, `runtime/touch.cpp`, `runtime/input.c`, `v0.30`)**:
   - Opera direto na memória `MEM` de `TESV.exe` 1.9.32.0.8 na thread principal (`g_thePlayer` `0x01B2E8E4`, `PlayerCamera` `0x012E7288`, `ThirdPersonState` `+0x90`/`+0xAC`/`+0xB0`, `ProcessLists` `0x012E32E8`, `g_handleTable` `0x01310638`, `MenuManager` `0x012E3548`, `g_worldToCamMatrix` `0x01B3EA10`).
   - Verifica `Actor::IsDead`, `Actor::IsInCombat`, `IsPlayerTeammate` (`+0x7C >> 26`), altura real da bounding box (`ActorProcessManager->middle->bound`), suavização exponencial independente de FPS, troca de alvo com stick direito, auto-switch ao abater inimigo e mira D3D9 3D projetada em `touch_draw()`.
-- **Seletor de Câmera 3ª Pessoa (`LauncherActivity.java`, `InGameMenuOverlay.java`, `v0.30`)**: grava presets `[Camera]` + `[Combat]` no `Skyrim.ini` (*Vanilla*, *Ação Moderna / Witcher*, *God of War*, *Souls / Elden Ring*).
 
 ---
 
 ## Desempenho Medido (Snapdragon 865 / Adreno 650)
 
-Testado em **MANGMI Pocket_Max** (Snapdragon 865, Adreno 650, Android 13, 1920×1080 120 Hz OLED) na cena 3D aberta fora de Whiterun com **FPS desbloqueado** (driver do sistema Adreno, `FP16=on`):
+Testado em dispositivo **Snapdragon 865 / Adreno 650** (Android 13, 1920×1080 120 Hz OLED) na cena 3D aberta fora de Whiterun com **FPS desbloqueado** (driver do sistema Adreno, `FP16=on`):
 
-| Preset / Versão (Whiterun 3D, FPS livre) | Desempenho Medido | Observação |
+| Preset / Versão (Mundo Aberto 3D, FPS livre) | Desempenho Medido | Observação |
 |---|---|---|
 | `540p Baixo` + HWC (`v0.25`) | **53,1 FPS (18,8 ms)** | vs 48,8 FPS na v0.24 (ganho puro de CPU pré-PGO) |
 | `540p Baixo` + **Qualcomm SGSR v1** (`v0.25`) | **54,0 FPS (18,6 ms)** | Upscale 1080p nítido com custo ~0 FPS |
-| `720p Equilibrado` + HighRes01-03 + SkyUI + PT-BR (`v0.27 ULTRA`) | **43,3 FPS méd (p50 16,66 ms / p99 33,34 ms)** | Main Thread em **34–44% CPU** (3,5% no Menu) |
+| `720p Equilibrado` + pacotes HighRes + mods de UI/tradução (`v0.27 ULTRA`) | **43,3 FPS méd (p50 16,66 ms / p99 33,34 ms)** | Main Thread em **34–44% CPU** (3,5% no Menu) |
 | Adreno Sistema vs Turnip (`720p Equilibrado`) | **45,4 FPS** vs 30,8 FPS | Driver Adreno do sistema +47% mais rápido |
 
 ---
@@ -124,4 +125,4 @@ python3 ../tools/gen_symbol_order.py --profdata ../pgo/skyrim.profdata \
 
 ---
 
-← [Voltar para a página principal](../README.md) · [Guia para Leigos](COMO_FUNCIONA.md) · [Guia Visual de Câmeras](CAMERA_3A_PESSOA.md)
+← [Voltar para a página principal](../README.pt-BR.md) · [Guia para Leigos](COMO_FUNCIONA.md)
